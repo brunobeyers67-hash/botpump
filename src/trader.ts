@@ -87,7 +87,22 @@ async function tradeWithFallback(base: Record<string, unknown>, pools: string[])
 // The wallet bought `mint` at `refMc`, spending `walletSol`, on `pool`.
 // Mirror with a real buy sized at walletSol / divisor, on the same venue.
 export async function onWalletBuy(mint: string, refMc: number | undefined, walletSol: number | undefined, pool?: string): Promise<void> {
-  if (!enabled || positions.has(mint) || refMc == null) return;
+  if (!enabled || refMc == null) return;
+
+  // Already holding this token and the wallet buys it AGAIN (sell+rebuy or add):
+  // re-arm the position instead of ignoring it — fresh entry reference and a
+  // reset exit clock, so we keep following the wallet instead of exiting too early.
+  const existing = positions.get(mint);
+  if (existing) {
+    existing.entryMc = refMc;
+    existing.peak = refMc;
+    existing.entryTs = Date.now();
+    existing.beHit = false;
+    existing.legFilled = existing.strategy.legs.map(() => false);
+    notify(`🔁 ${short(mint)} ré-armé (le wallet a racheté) · ${currentName()}`);
+    return;
+  }
+
   if (!(walletSol && walletSol > 0)) return; // need the wallet's buy size to scale ours
   if (positions.size >= MAX_POSITIONS) { notify(`⚠️ Max positions (${MAX_POSITIONS}) atteint — achat de ${short(mint)} ignoré.`); return; }
 
