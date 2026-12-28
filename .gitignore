@@ -1,3 +1,7 @@
 node_modules
 dist
 .env
+
+# SQLite database (persisted data)
+data.db
+data.db-*

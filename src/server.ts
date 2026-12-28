@@ -6,13 +6,20 @@ import { WebSocket, WebSocketServer } from "ws";
 import type { PumpFunEvent } from "./types.js";
 import { OnchainSource } from "./sources/onchain.js";
 import { PumpPortalWalletFeed } from "./sources/pumpportal-wallet.js";
+import { saveCreation, loadCreations, saveTrade, saveSimTrade, loadSimTrades, clearSimTrades } from "./db.js";
+
+interface SimTradeMsg {
+  combo?: string; mint?: string; entryMc?: number; exitMc?: number;
+  pnlPct?: number; reason?: string; closedAt?: number;
+}
 
 const PORT = Number(process.env.PORT ?? 3000);
 const MAX_EVENTS = 200; // Creations kept for the main feed (replayed to new clients).
 const HISTORY_MINTS = 400; // How many recent tokens we keep a per-mint timeline for.
 const HISTORY_PER_MINT = 300; // Max events kept per token (newest first).
 
-const feed: PumpFunEvent[] = [];
+// Restore the recent creations from the DB so the feed isn't empty after a restart.
+const feed: PumpFunEvent[] = loadCreations(MAX_EVENTS);
 // Per-token timeline (create + trades + bond), only for recently created mints.
 const histories = new Map<string, PumpFunEvent[]>();
 // Which mint each connected client is currently viewing in its detail panel.
@@ -42,6 +49,7 @@ function clearClientScans(client: WebSocket): void {
 walletFeed.handlers(
   (trade) => {
     // All wallet-page trade data comes from PumpPortal (reliable market cap).
+    saveTrade(trade); // persist every wallet/token trade
     const walletMsg = JSON.stringify({ type: "walletTrade", event: trade });
     const tokenMsg = JSON.stringify({ type: "tokenTrade", event: trade });
     for (const client of browserServer.clients) {
@@ -85,6 +93,8 @@ walletFeed.handlers(
 // last broadcast tick — so the browser gets throttled real-time MC updates.
 const marketCaps = new Map<string, number>();
 const mcDirty = new Set<string>();
+// Seed MC from the restored feed so the main page shows it right after a restart.
+for (const event of feed) if (typeof event.marketCapSol === "number") marketCaps.set(event.mint, event.marketCapSol);
 
 // Rug-risk tracking. Sole signal: a heavy snipe/bundle — more than
 // SNIPE_RISK_TOKENS bought within the first second after creation.
@@ -137,8 +147,12 @@ browserServer.on("connection", (client) => {
   }
   client.send(JSON.stringify({ type: "mc", solUsd, prices, risk, snipe }));
 
+  // Simulation history (copy trading) persisted server-side — the wallet page
+  // renders its grid from this instead of browser localStorage.
+  client.send(JSON.stringify({ type: "simHistory", trades: loadSimTrades() }));
+
   client.on("message", (raw) => {
-    let msg: { t?: string; mint?: string; wallet?: string };
+    let msg: { t?: string; mint?: string; wallet?: string; trade?: SimTradeMsg };
     try {
       msg = JSON.parse(raw.toString());
     } catch {
@@ -167,6 +181,16 @@ browserServer.on("connection", (client) => {
       if (previous) walletFeed.unwatchAccount(previous);
       walletWatching.delete(client);
       clearClientScans(client);
+    } else if (msg.t === "simRecord" && msg.trade) {
+      const r = msg.trade;
+      if (typeof r.combo === "string" && typeof r.pnlPct === "number" && typeof r.closedAt === "number") {
+        saveSimTrade({
+          combo: r.combo, mint: r.mint ?? null, entryMc: r.entryMc ?? null,
+          exitMc: r.exitMc ?? null, pnlPct: r.pnlPct, reason: r.reason ?? null, closedAt: r.closedAt
+        });
+      }
+    } else if (msg.t === "simReset") {
+      clearSimTrades();
     }
   });
 
@@ -183,6 +207,7 @@ const source = new OnchainSource();
 
 source.start((event) => {
   if (event.kind === "new_token") {
+    saveCreation(event); // persist to DB
     if (typeof event.marketCapSol === "number") {
       marketCaps.set(event.mint, event.marketCapSol);
       mcDirty.add(event.mint);

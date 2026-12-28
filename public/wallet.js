@@ -28,22 +28,9 @@ const EXITS = [7, 10, 15, 20, 30, 50];
 const comboKey = (entry, exit) => `${entry}_${exit}`;
 const sims = new Map();
 
-// Closed simulations are recorded and persisted across sessions (localStorage).
-const SIM_STORAGE_KEY = "pumpfun-sim-history";
-let simHistory = loadSimHistory();
-
-function loadSimHistory() {
-  try {
-    return JSON.parse(localStorage.getItem(SIM_STORAGE_KEY) || "[]");
-  } catch {
-    return [];
-  }
-}
-function saveSimHistory() {
-  try {
-    localStorage.setItem(SIM_STORAGE_KEY, JSON.stringify(simHistory));
-  } catch {}
-}
+// Closed simulations are recorded server-side (SQLite). The server sends the
+// history on connect ({type:"simHistory"}); we persist new ones via {t:"simRecord"}.
+let simHistory = [];
 
 const MAX_TOKEN_TRADES = 400;
 const tokenTrades = [];
@@ -83,7 +70,7 @@ const padreLink = (mint) =>
 simMeta.addEventListener("click", (event) => {
   if (!event.target.closest("#sim-reset")) return;
   simHistory = [];
-  saveSimHistory();
+  if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ t: "simReset" }));
   renderGrid();
 });
 
@@ -126,6 +113,9 @@ function connect() {
       updateSim(msg.event.mint, msg.event.marketCapSol);
     } else if (msg.type === "mc") {
       if (msg.solUsd) solUsd = msg.solUsd;
+    } else if (msg.type === "simHistory") {
+      simHistory = Array.isArray(msg.trades) ? msg.trades : [];
+      renderGrid();
     } else if (msg.type === "walletError") {
       empty.hidden = false;
       empty.textContent = "⚠️ " + msg.message;
@@ -252,8 +242,9 @@ function closeSim(mint) {
 }
 
 function recordResult(combo, rec) {
-  simHistory.push({ combo, ...rec, closedAt: Date.now() });
-  saveSimHistory();
+  const trade = { combo, ...rec, closedAt: Date.now() };
+  simHistory.push(trade);
+  if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ t: "simRecord", trade }));
   renderGrid();
 }
 

@@ -43,6 +43,15 @@ Détection « Mayhem » : le flag est décodé **directement on-chain** depuis l
 
 Détection « rug risk » (`server.ts`) : **un seul signal** — un bundle/snipe lourd. On somme les tokens achetés dans la **1ʳᵉ seconde** après création (fenêtre `SNIPE_WINDOW_MS`, via `createdAt`/`firstSecBuy`), toujours affiché en M dans la colonne « 1s Buy ». Si ce total dépasse `SNIPE_RISK_TOKENS` (100M), le mint est flaggé `risk: ["bundle"]` (poussé dans les ticks `mc`). Front : disclaimer « ⚠️ Rug? » + ligne surlignée + filtre `risky` uniquement pour ces tokens. (Les anciens signaux `dev_sold`/`dump` ont été retirés.)
 
+## Persistance (DB)
+
+- `src/db.ts` — **SQLite via `node:sqlite`** (intégré à Node, pas de module natif). Fichier `data.db` (ou `DB_PATH`), gitignoré. **Requiert le flag `--experimental-sqlite`** (déjà dans les scripts `dev`/`start`).
+- Tables : `creations` (feed), `trades` (tous les trades PumpPortal wallet+tokens), `sim_trades` (résultats de copy-trading).
+- Au démarrage, `server.ts` recharge les 200 dernières créations (`loadCreations`) → le feed n'est pas vide après un reboot. Les créations/trades sont écrits au fil de l'eau.
+- Simulations : le moteur reste **côté navigateur**, mais l'historique est **persisté serveur** — le client reçoit `{type:"simHistory"}` à la connexion, enregistre via `{t:"simRecord"}`, et réinitialise via `{t:"simReset"}` (plus de localStorage).
+- Les statements sont **préparés à chaque appel** (les StatementSync de node:sqlite peuvent être finalisés par le GC si gardés au niveau module).
+- **VPS / PM2** : lancer avec le flag → `pm2 start dist/server.js --name pumpfun --node-args="--experimental-sqlite"` (ou `pm2 start npm --name pumpfun -- start`).
+
 ## Notes
 
 - Mettre à jour ce fichier quand : la structure des dossiers change, une source de données est ajoutée/retirée, ou une décision d'architecture non évidente est prise.
