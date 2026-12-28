@@ -8,6 +8,7 @@ export interface TelegramHandlers {
   on(): void;
   off(): void;
   setStrategy(id: string): boolean;
+  setDivisor(n: number): boolean;
   status(): string;
 }
 
@@ -70,11 +71,14 @@ function handleCommand(h: TelegramHandlers, text: string): void {
       if (!arg) void sendTelegram("Usage: /strategy <id ou nom> (ex. /strategy flip30)");
       else if (!h.setStrategy(arg)) void sendTelegram(`Stratégie inconnue: ${arg}`);
       break;
+    case "/divisor":
+      if (!h.setDivisor(Number(arg))) void sendTelegram("Usage: /divisor <nombre > 0> (ex. /divisor 15 → mise = achat wallet ÷ 15)");
+      break;
     case "/status":
       void sendTelegram(h.status());
       break;
     case "/help":
-      void sendTelegram("Commandes:\n/on — activer le trading réel\n/off — désactiver\n/strategy <id|nom> — changer de stratégie\n/status — état actuel");
+      void sendTelegram("Commandes:\n/on — activer le trading réel\n/off — désactiver\n/strategy <id|nom> — changer de stratégie\n/divisor <n> — mise = achat wallet ÷ n\n/status — état actuel");
       break;
     default:
       void sendTelegram("Commande inconnue. /help pour la liste.");

@@ -4,13 +4,15 @@ import { STRATEGIES, strategyById, openPosition, stepPosition, type Position, ty
 // wallet's BUYS (fixed size) and exits per the selected strategy's rules.
 // OFF by default — only turned on from Telegram. Small fixed size for safety.
 const TRADE_URL = "https://pumpportal.fun/api/trade";
-const TRADE_SOL = Number(process.env.TRADE_SOL ?? 0.1); // SOL per position
 const MAX_POSITIONS = Number(process.env.TRADE_MAX_POSITIONS ?? 5);
-const SLIPPAGE = Number(process.env.TRADE_SLIPPAGE ?? 15);
+const MAX_SOL = Number(process.env.TRADE_MAX_SOL ?? 0); // optional hard cap per trade (0 = none)
+const SLIPPAGE = Number(process.env.TRADE_SLIPPAGE ?? 30); // % — memecoins move fast
 const PRIORITY_FEE = Number(process.env.TRADE_PRIORITY_FEE ?? 0.00005);
 
 let enabled = false;
 let strategyId = process.env.TRADE_STRATEGY ?? "flip30";
+// Position size = the wallet's buy amount divided by this (configurable via Telegram).
+let divisor = Number(process.env.TRADE_DIVISOR ?? 15);
 let notify: (text: string) => void = () => {};
 
 const positions = new Map<string, Position>();
@@ -19,7 +21,14 @@ export function setNotifier(fn: (text: string) => void): void { notify = fn; }
 export function isEnabled(): boolean { return enabled; }
 export function setEnabled(on: boolean): void {
   enabled = on;
-  notify(on ? `🟢 Trading réel ACTIVÉ · stratégie: ${currentName()} · ${TRADE_SOL} SOL/trade` : "🔴 Trading réel DÉSACTIVÉ (positions ouvertes gérées jusqu'à leur sortie).");
+  notify(on ? `🟢 Trading réel ACTIVÉ · stratégie: ${currentName()} · taille = achat wallet ÷ ${divisor}` : "🔴 Trading réel DÉSACTIVÉ (positions ouvertes gérées jusqu'à leur sortie).");
+}
+
+export function setDivisor(n: number): boolean {
+  if (!(n > 0) || !Number.isFinite(n)) return false;
+  divisor = n;
+  notify(`⚙️ Diviseur de mise: ÷${divisor} (taille = montant acheté par le wallet ÷ ${divisor})`);
+  return true;
 }
 export function setStrategy(id: string): boolean {
   const s = strategyById(id) ?? STRATEGIES.find((x) => x.name.toLowerCase() === id.toLowerCase());
@@ -35,7 +44,7 @@ export function status(): string {
   const lines = [
     `État: ${enabled ? "🟢 ON" : "🔴 OFF"}`,
     `Stratégie: ${currentName()}`,
-    `Taille: ${TRADE_SOL} SOL/trade · max ${MAX_POSITIONS} positions`,
+    `Mise: achat wallet ÷ ${divisor}${MAX_SOL > 0 ? ` (plafond ${MAX_SOL} SOL)` : ""} · max ${MAX_POSITIONS} positions`,
     `Positions ouvertes: ${positions.size}`
   ];
   return lines.join("\n");
@@ -58,19 +67,26 @@ async function pumpTrade(body: Record<string, unknown>): Promise<{ signature?: s
   }
 }
 
-// The wallet bought `mint` at `refMc` (SOL market cap). Mirror with a real buy.
-export async function onWalletBuy(mint: string, refMc: number | undefined): Promise<void> {
+// The wallet bought `mint` at `refMc` (SOL market cap), spending `walletSol`.
+// Mirror with a real buy sized at walletSol / divisor.
+export async function onWalletBuy(mint: string, refMc: number | undefined, walletSol: number | undefined): Promise<void> {
   if (!enabled || positions.has(mint) || refMc == null) return;
+  if (!(walletSol && walletSol > 0)) return; // need the wallet's buy size to scale ours
   if (positions.size >= MAX_POSITIONS) { notify(`⚠️ Max positions (${MAX_POSITIONS}) atteint — achat de ${short(mint)} ignoré.`); return; }
+
+  let amount = walletSol / divisor;
+  if (MAX_SOL > 0) amount = Math.min(amount, MAX_SOL);
+  amount = Math.max(0.000001, Math.round(amount * 1e6) / 1e6); // round, tiny floor
+
   // Reserve the slot immediately to avoid double-buys from rapid events.
   positions.set(mint, openPosition(currentStrategy(), refMc, Date.now()));
-  const r = await pumpTrade({ action: "buy", mint, amount: TRADE_SOL, denominatedInSol: "true", slippage: SLIPPAGE, priorityFee: PRIORITY_FEE, pool: "auto" });
+  const r = await pumpTrade({ action: "buy", mint, amount, denominatedInSol: "true", slippage: SLIPPAGE, priorityFee: PRIORITY_FEE, pool: "auto" });
   if (r.error) {
     positions.delete(mint);
     notify(`❌ Achat ${short(mint)} échoué: ${r.error}`);
     return;
   }
-  notify(`🟩 ACHAT ${TRADE_SOL} SOL · ${short(mint)} · ${currentName()}\nhttps://solscan.io/tx/${r.signature}`);
+  notify(`🟩 ACHAT ${amount} SOL (wallet ${walletSol.toFixed(3)} ÷ ${divisor}) · ${short(mint)} · ${currentName()}\nhttps://solscan.io/tx/${r.signature}`);
 }
 
 // New price for a held token: evaluate exits and sell if triggered.

@@ -93,7 +93,7 @@ walletFeed.handlers(
     // feed every price to open positions so they exit per the chosen strategy.
     void trader.onPrice(trade.mint, trade.marketCapSol as number, Date.now());
     if (trade.txType === "buy" && [...walletWatching.values()].includes(trade.traderPublicKey)) {
-      void trader.onWalletBuy(trade.mint, trade.marketCapSol);
+      void trader.onWalletBuy(trade.mint, trade.marketCapSol, trade.solAmount);
     }
   },
   (notice) => {
@@ -317,6 +317,7 @@ startTelegram({
   on: () => trader.setEnabled(true),
   off: () => trader.setEnabled(false),
   setStrategy: (id) => trader.setStrategy(id),
+  setDivisor: (n) => trader.setDivisor(n),
   status: () => trader.status()
 });
 
