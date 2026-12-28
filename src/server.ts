@@ -31,18 +31,32 @@ const walletWatching = new Map<WebSocket, string>();
 // wallet bought them (and hasn't sold yet). NOT from PumpPortal — fed on-chain
 // via a per-token logsSubscribe (covers bonding curve AND PumpSwap/AMM).
 const tokenScans = new Map<WebSocket, Set<string>>();
-const tokenScanRefs = new Map<string, number>(); // mint -> #clients scanning (for subscribe/unsubscribe)
 const walletFeed = new PumpPortalWalletFeed();
 
-// Decrement scan refs for all of a client's tokens and unsubscribe orphans.
-function clearClientScans(client: WebSocket): void {
-  const mints = tokenScans.get(client);
-  if (!mints) return;
-  for (const mint of mints) {
-    const refs = (tokenScanRefs.get(mint) ?? 1) - 1;
-    if (refs <= 0) { tokenScanRefs.delete(mint); walletFeed.unwatchToken(mint); }
-    else tokenScanRefs.set(mint, refs);
+// Once the wallet buys a token we keep streaming its trades for this long —
+// regardless of when the wallet sells — so client-side strategies can play out
+// (TP/SL/trailing/time exits). Then we unsubscribe and tell clients to close.
+const TRACK_WINDOW_MS = 10 * 60_000;
+const trackTimers = new Map<string, NodeJS.Timeout>();
+
+function startTracking(mint: string): void {
+  const existing = trackTimers.get(mint);
+  if (existing) clearTimeout(existing);
+  else walletFeed.watchToken(mint); // first buy of this token => subscribe
+  trackTimers.set(mint, setTimeout(() => endTracking(mint), TRACK_WINDOW_MS));
+}
+
+function endTracking(mint: string): void {
+  trackTimers.delete(mint);
+  walletFeed.unwatchToken(mint);
+  const message = JSON.stringify({ type: "tokenTrackEnd", mint });
+  for (const [client, mints] of tokenScans) {
+    if (mints.delete(mint) && client.readyState === WebSocket.OPEN) client.send(message);
   }
+}
+
+function clearClientScans(client: WebSocket): void {
+  // Drop the client's interest; global tracking timers clean up on their own.
   tokenScans.delete(client);
 }
 
@@ -58,23 +72,13 @@ walletFeed.handlers(
       // 1) The tracked wallet's own trade.
       if (walletWatching.get(client) === trade.traderPublicKey) {
         client.send(walletMsg);
-        // Buy => follow that token's trades via PumpPortal (for the simulation);
-        // sell => stop. Ref-counted across clients.
-        let mints = tokenScans.get(client);
+        // Buy => start following that token for a fixed window (for the strategies).
+        // Sells are NOT acted upon: strategies decide their own exits.
         if (trade.txType === "buy") {
+          let mints = tokenScans.get(client);
           if (!mints) tokenScans.set(client, (mints = new Set()));
-          if (!mints.has(trade.mint)) {
-            mints.add(trade.mint);
-            const refs = (tokenScanRefs.get(trade.mint) ?? 0) + 1;
-            tokenScanRefs.set(trade.mint, refs);
-            if (refs === 1) walletFeed.watchToken(trade.mint);
-          }
-        } else if (trade.txType === "sell" && mints?.has(trade.mint)) {
-          mints.delete(trade.mint);
-          const refs = (tokenScanRefs.get(trade.mint) ?? 1) - 1;
-          if (refs <= 0) { tokenScanRefs.delete(trade.mint); walletFeed.unwatchToken(trade.mint); }
-          else tokenScanRefs.set(trade.mint, refs);
-          if (mints.size === 0) tokenScans.delete(client);
+          mints.add(trade.mint);
+          startTracking(trade.mint);
         }
       }
 

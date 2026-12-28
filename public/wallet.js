@@ -19,13 +19,33 @@ let apiEvents = 0; // total trade events received from the PumpPortal API
 const simMeta = document.querySelector("#sim-meta");
 const simRows = document.querySelector("#sim-rows");
 
-// Buy-simulation grid (paper trading). For each token the wallet buys we run a
-// grid of strategies: enter when the MC drops to one of ENTRIES (% vs the buy
-// MC), take-profit at one of EXITS (% vs the entry). If the wallet sells first,
-// the position closes at the current price. `sims` holds live per-token state.
-const ENTRIES = [-2, -7, -10, -20];
-const EXITS = [7, 10, 15, 20, 30, 50];
-const comboKey = (entry, exit) => `${entry}_${exit}`;
+// Buy-simulation strategies (paper trading). Each token the wallet buys runs ALL
+// strategies in parallel; they exit on their OWN rules (not on the wallet's sell).
+// entry: "now" (at the wallet's buy MC) | "dip"/"breakout" at epct% vs ref.
+// exits: tp (take-profit %), sl (stop-loss %), trail (trailing stop % from peak),
+//        be (arm breakeven after +%), timeSec (max hold then exit at market).
+const STRATEGIES = [
+  { id: "scalp12", name: "Scalp +12 / −8", entry: "now", tp: 12, sl: 8 },
+  { id: "scalp20", name: "Scalp +20 / −12", entry: "now", tp: 20, sl: 12 },
+  { id: "run60", name: "Laisser courir +60 / −20", entry: "now", tp: 60, sl: 20 },
+  { id: "trail12", name: "Trailing serré 12%", entry: "now", trail: 12 },
+  { id: "trail25", name: "Trailing large 25%", entry: "now", trail: 25 },
+  { id: "be15t12", name: "Breakeven +15 → trail 12", entry: "now", be: 15, trail: 12 },
+  { id: "dip10", name: "Dip −10 → +25 / −10", entry: "dip", epct: -10, tp: 25, sl: 10 },
+  { id: "dip20", name: "Dip −20 → +45 / −15", entry: "dip", epct: -20, tp: 45, sl: 15 },
+  { id: "dip15tr", name: "Dip −15 trailing 18", entry: "dip", epct: -15, trail: 18 },
+  { id: "dip30", name: "Dip −30 moonshot +80 / −20", entry: "dip", epct: -30, tp: 80, sl: 20 },
+  { id: "mom15", name: "Momentum +15 trailing 20", entry: "breakout", epct: 15, trail: 20 },
+  { id: "mom25", name: "Momentum +25 → +50 / −15", entry: "breakout", epct: 25, tp: 50, sl: 15 },
+  { id: "brk10", name: "Breakout +10 → +30 / −12", entry: "breakout", epct: 10, tp: 30, sl: 12 },
+  { id: "flip60", name: "Flip 60s", entry: "now", timeSec: 60 },
+  { id: "flip30", name: "Flip 30s", entry: "now", timeSec: 30 },
+  { id: "pat5", name: "Patient 5min · +30 / −20", entry: "now", tp: 30, sl: 20, timeSec: 300 },
+  { id: "moon", name: "Moonshot +150 / −25", entry: "now", tp: 150, sl: 25 },
+  { id: "trailXL", name: "Trailing XL 35%", entry: "now", trail: 35 },
+  { id: "hf", name: "Scalp HF +8 / −5", entry: "now", tp: 8, sl: 5 },
+  { id: "dip7", name: "Dip −7 scalp +15 / −7", entry: "dip", epct: -7, tp: 15, sl: 7 }
+];
 const sims = new Map();
 
 // Closed simulations are recorded server-side (SQLite). The server sends the
@@ -103,14 +123,18 @@ function connect() {
     } else if (msg.type === "walletTrade") {
       if (msg.event.traderPublicKey === currentWallet) {
         addTrade(msg.event);
-        // Buy => the server starts scanning this token's trades; sell => stops.
+        // Buy => start the strategies on this token. Sells are ignored: each
+        // strategy exits on its own rules (the server keeps feeding the token).
         if (msg.event.txType === "buy") { scannedTokens.add(msg.event.mint); startSim(msg.event.mint, msg.event.marketCapSol); }
-        else if (msg.event.txType === "sell") { scannedTokens.delete(msg.event.mint); closeSim(msg.event.mint); }
         updateScanned();
       }
     } else if (msg.type === "tokenTrade") {
       addTokenTrade(msg.event);
-      updateSim(msg.event.mint, msg.event.marketCapSol);
+      updateSim(msg.event.mint, msg.event.marketCapSol, msg.event.timestamp);
+    } else if (msg.type === "tokenTrackEnd") {
+      scannedTokens.delete(msg.mint);
+      updateScanned();
+      endSim(msg.mint);
     } else if (msg.type === "mc") {
       if (msg.solUsd) solUsd = msg.solUsd;
     } else if (msg.type === "simHistory") {
@@ -197,44 +221,65 @@ function updateScanned() {
     .join("");
 }
 
-// --- Buy-simulation grid (paper trading) ---
+// --- Buy-simulation engine (paper trading, 20 strategies in parallel) ---
 
 function startSim(mint, buyMc) {
-  // Reference = the wallet's actual buy MC (PumpPortal). Each (entry, exit) combo
-  // starts "waiting"; falls back to the first observed trade if buy MC is missing.
-  const combos = {};
-  for (const e of ENTRIES) for (const x of EXITS) combos[comboKey(e, x)] = { status: "waiting", entryMc: null };
-  sims.set(mint, { mint, refMc: buyMc ?? null, currentMc: buyMc ?? null, combos });
+  const strats = {};
+  for (const s of STRATEGIES) strats[s.id] = { status: "waiting", entryMc: null, peak: null, entryTs: 0, beHit: false };
+  sims.set(mint, { mint, refMc: buyMc ?? null, currentMc: buyMc ?? null, strats });
   renderGrid();
 }
 
-function updateSim(mint, mc) {
+function updateSim(mint, mc, ts) {
   const sim = sims.get(mint);
   if (!sim || mc == null) return;
   if (sim.refMc == null) sim.refMc = mc; // fallback when the buy MC was unknown
   sim.currentMc = mc;
-  for (const e of ENTRIES) {
-    const entryTarget = sim.refMc * (1 + e / 100);
-    for (const x of EXITS) {
-      const c = sim.combos[comboKey(e, x)];
-      if (c.status === "waiting" && mc <= entryTarget) { c.status = "open"; c.entryMc = entryTarget; }
-      if (c.status === "open" && mc >= c.entryMc * (1 + x / 100)) {
-        c.status = "closed";
-        // Take-profit hit => exactly +x% at the TP target.
-        recordResult(comboKey(e, x), { mint: sim.mint, entryMc: c.entryMc, exitMc: c.entryMc * (1 + x / 100), pnlPct: x, reason: "tp" });
-      }
+  const now = ts || Date.now();
+
+  for (const s of STRATEGIES) {
+    const st = sim.strats[s.id];
+    if (st.status === "closed") continue;
+
+    if (st.status === "waiting") {
+      let enter = s.entry === "now";
+      if (s.entry === "dip") enter = mc <= sim.refMc * (1 + s.epct / 100);
+      else if (s.entry === "breakout") enter = mc >= sim.refMc * (1 + s.epct / 100);
+      if (!enter) continue;
+      st.status = "open";
+      st.entryMc = s.entry === "now" ? sim.refMc : mc; // "now" enters at the wallet's buy MC
+      st.peak = mc;
+      st.entryTs = now;
+      continue; // don't evaluate exits on the entry tick
+    }
+
+    // open position
+    st.peak = Math.max(st.peak, mc);
+    const chg = (mc / st.entryMc - 1) * 100;
+    if (s.be != null && !st.beHit && (st.peak / st.entryMc - 1) * 100 >= s.be) st.beHit = true;
+
+    let exit = null;
+    if (s.sl != null && chg <= -s.sl) exit = { price: mc, reason: "sl" };
+    else if (st.beHit && mc <= st.entryMc) exit = { price: st.entryMc, reason: "be" };
+    else if (s.tp != null && chg >= s.tp) exit = { price: st.entryMc * (1 + s.tp / 100), reason: "tp" };
+    else if (s.trail != null && mc <= st.peak * (1 - s.trail / 100)) exit = { price: mc, reason: "trail" };
+    else if (s.timeSec != null && now - st.entryTs >= s.timeSec * 1000) exit = { price: mc, reason: "time" };
+
+    if (exit) {
+      st.status = "closed";
+      recordResult(s.id, { mint, entryMc: st.entryMc, exitMc: exit.price, pnlPct: (exit.price / st.entryMc - 1) * 100, reason: exit.reason });
     }
   }
 }
 
-function closeSim(mint) {
+// Tracking window ended server-side: force-close any still-open positions.
+function endSim(mint) {
   const sim = sims.get(mint);
   if (!sim) return;
-  // Wallet sold => we lose the price feed: close every open position at market.
-  for (const [e, x] of ENTRIES.flatMap((e) => EXITS.map((x) => [e, x]))) {
-    const c = sim.combos[comboKey(e, x)];
-    if (c.status === "open") {
-      recordResult(comboKey(e, x), { mint, entryMc: c.entryMc, exitMc: sim.currentMc, pnlPct: (sim.currentMc / c.entryMc - 1) * 100, reason: "sell" });
+  for (const s of STRATEGIES) {
+    const st = sim.strats[s.id];
+    if (st.status === "open") {
+      recordResult(s.id, { mint, entryMc: st.entryMc, exitMc: sim.currentMc, pnlPct: (sim.currentMc / st.entryMc - 1) * 100, reason: "end" });
     }
   }
   sims.delete(mint);
@@ -251,7 +296,13 @@ function recordResult(combo, rec) {
 const signedPct = (v) => `${v >= 0 ? "+" : ""}${v.toFixed(Math.abs(v) >= 10 ? 0 : 1)}%`;
 const pnlCls = (v) => (v >= 0 ? "pos" : "neg");
 
-// Aggregate the persisted results per combo and render the metrics table.
+const REASON_LABELS = {
+  tp: ["TP atteint", "tp"], sl: ["Stop-loss", "sell"], trail: ["Trailing stop", "tp"],
+  time: ["Temps écoulé", "sell"], be: ["Breakeven", "sell"], end: ["Fin fenêtre", "sell"]
+};
+const stratName = (id) => STRATEGIES.find((s) => s.id === id)?.name ?? id;
+
+// Aggregate the persisted results per strategy and render the metrics table.
 let bestCombo = null;
 function renderGrid() {
   const agg = {};
@@ -261,42 +312,33 @@ function renderGrid() {
     a.best = Math.max(a.best, t.pnlPct); a.worst = Math.min(a.worst, t.pnlPct);
   }
   bestCombo = null;
-  for (const key in agg) if (!bestCombo || agg[key].sum > agg[bestCombo].sum) bestCombo = key;
+  for (const key in agg) if (agg[key].n && (!bestCombo || agg[key].sum > agg[bestCombo].sum)) bestCombo = key;
 
-  // Live positions per combo (open/waiting) across all currently tracked tokens.
+  // Live positions (open/waiting) per strategy across all tracked tokens.
   const live = {};
   for (const [, sim] of sims) {
-    for (const key in sim.combos) {
-      const s = sim.combos[key].status;
-      if (s === "open" || s === "waiting") ((live[key] ??= 0), (live[key]++));
+    for (const id in sim.strats) {
+      const s = sim.strats[id].status;
+      if (s === "open" || s === "waiting") live[id] = (live[id] || 0) + 1;
     }
   }
 
-  const rows = [];
-  for (const e of ENTRIES) for (const x of EXITS) {
-    const key = comboKey(e, x);
+  simRows.innerHTML = STRATEGIES.map((strat) => {
+    const key = strat.id;
     const a = agg[key];
     const liveN = live[key] || 0;
+    const name = escapeHtml(strat.name);
     if ((!a || !a.n) && !liveN) {
-      rows.push(`<tr class="combo-row empty"><td>${e}%</td><td>+${x}%</td><td class="num">0</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td></td></tr>`);
-      continue;
+      return `<tr class="combo-row empty"><td>${name}</td><td class="num">0</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td></td></tr>`;
     }
     const isBest = key === bestCombo ? " best" : "";
     const liveTag = liveN ? ` <small>+${liveN} live</small>` : "";
     if (!a || !a.n) {
-      // Only live positions, no closed trades yet.
-      rows.push(`<tr class="combo-row${isBest}" data-combo="${key}">
-        <td>${e}%</td><td>+${x}%</td>
-        <td class="num">0${liveTag}</td>
-        <td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td>
-        <td class="num caret">▸</td>
-      </tr>`);
-      continue;
+      return `<tr class="combo-row${isBest}" data-combo="${key}"><td>${name}</td><td class="num">0${liveTag}</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num caret">▸</td></tr>`;
     }
     const wr = (a.wins / a.n) * 100;
-    rows.push(`<tr class="combo-row${isBest}" data-combo="${key}">
-      <td>${e}%</td>
-      <td>+${x}%</td>
+    return `<tr class="combo-row${isBest}" data-combo="${key}">
+      <td>${name}</td>
       <td class="num">${a.n}${liveTag}</td>
       <td class="num">${wr.toFixed(0)}% <small>${a.wins}/${a.n - a.wins}</small></td>
       <td class="num"><b class="${pnlCls(a.sum)}">${signedPct(a.sum)}</b></td>
@@ -304,72 +346,46 @@ function renderGrid() {
       <td class="num pos">${signedPct(a.best)}</td>
       <td class="num neg">${signedPct(a.worst)}</td>
       <td class="num caret">▸</td>
-    </tr>`);
-  }
-  simRows.innerHTML = rows.join("");
+    </tr>`;
+  }).join("");
   renderMeta();
 }
 
-// Expand/collapse a combo row to show every individual simulated trade.
+// Expand/collapse a strategy row to show every individual simulated trade.
 simRows.addEventListener("click", (event) => {
   const row = event.target.closest(".combo-row[data-combo]");
   if (!row) return;
   const combo = row.dataset.combo;
   const next = row.nextElementSibling;
   if (next && next.classList.contains("combo-detail")) { next.remove(); row.classList.remove("expanded"); return; }
-  // Collapse any other open detail first.
   simRows.querySelectorAll(".combo-detail").forEach((d) => d.remove());
   simRows.querySelectorAll(".combo-row.expanded").forEach((r) => r.classList.remove("expanded"));
   row.classList.add("expanded");
 
-  const [e, x] = combo.split("_").map(Number);
-  const tokenCell = (mint) => padreLink(mint);
   const rowsHtml = [];
-
-  // Live positions for this combo (one line per token currently tracked).
+  // Live positions for this strategy (one line per token currently tracked).
   for (const [mint, sim] of sims) {
-    const c = sim.combos[combo];
-    if (!c) continue;
-    if (c.status === "open") {
-      const pnl = (sim.currentMc / c.entryMc - 1) * 100;
-      rowsHtml.push(`<tr>
-        <td>${tokenCell(mint)}</td>
-        <td><span class="status status-open">En position</span></td>
-        <td class="num">${mcText(c.entryMc)}</td>
-        <td class="num">${mcText(sim.currentMc)}</td>
-        <td class="num ${pnlCls(pnl)}">${signedPct(pnl)}</td>
-        <td>en cours</td>
-      </tr>`);
-    } else if (c.status === "waiting") {
-      rowsHtml.push(`<tr>
-        <td>${tokenCell(mint)}</td>
-        <td><span class="status status-wait">Attente ${e}%</span></td>
-        <td class="num">—</td>
-        <td class="num">${mcText(sim.currentMc)}</td>
-        <td class="num">—</td>
-        <td>en cours</td>
-      </tr>`);
+    const st = sim.strats[combo];
+    if (!st) continue;
+    if (st.status === "open") {
+      const pnl = (sim.currentMc / st.entryMc - 1) * 100;
+      rowsHtml.push(`<tr><td>${padreLink(mint)}</td><td><span class="status status-open">En position</span></td><td class="num">${mcText(st.entryMc)}</td><td class="num">${mcText(sim.currentMc)}</td><td class="num ${pnlCls(pnl)}">${signedPct(pnl)}</td><td>en cours</td></tr>`);
+    } else if (st.status === "waiting") {
+      rowsHtml.push(`<tr><td>${padreLink(mint)}</td><td><span class="status status-wait">En attente d'entrée</span></td><td class="num">—</td><td class="num">${mcText(sim.currentMc)}</td><td class="num">—</td><td>en cours</td></tr>`);
     }
   }
-
   // Closed trades (persisted), newest first.
   for (const t of simHistory.filter((t) => t.combo === combo).reverse()) {
-    rowsHtml.push(`<tr>
-      <td>${tokenCell(t.mint)}</td>
-      <td>${t.reason === "tp" ? '<span class="tag tp">TP atteint</span>' : '<span class="tag sell">Vente wallet</span>'}</td>
-      <td class="num">${mcText(t.entryMc)}</td>
-      <td class="num">${mcText(t.exitMc)}</td>
-      <td class="num ${pnlCls(t.pnlPct)}">${signedPct(t.pnlPct)}</td>
-      <td title="${new Date(t.closedAt).toLocaleString()}">${relativeTime(t.closedAt)}</td>
-    </tr>`);
+    const [label, cls] = REASON_LABELS[t.reason] ?? [t.reason, "sell"];
+    rowsHtml.push(`<tr><td>${padreLink(t.mint)}</td><td><span class="tag ${cls}">${label}</span></td><td class="num">${mcText(t.entryMc)}</td><td class="num">${mcText(t.exitMc)}</td><td class="num ${pnlCls(t.pnlPct)}">${signedPct(t.pnlPct)}</td><td title="${new Date(t.closedAt).toLocaleString()}">${relativeTime(t.closedAt)}</td></tr>`);
   }
 
   const detail = document.createElement("tr");
   detail.className = "combo-detail";
-  detail.innerHTML = `<td colspan="9">
+  detail.innerHTML = `<td colspan="8">
     <table class="detail-trades">
-      <thead><tr><th>Token</th><th>Statut / issue</th><th class="num">Entrée</th><th class="num">Sortie / actuel</th><th class="num">P&amp;L</th><th>Quand</th></tr></thead>
-      <tbody>${rowsHtml.join("") || '<tr><td colspan="6" class="cell-empty">Aucun token pour cette combinaison</td></tr>'}</tbody>
+      <thead><tr><th>Token</th><th>Issue</th><th class="num">Entrée</th><th class="num">Sortie / actuel</th><th class="num">P&amp;L</th><th>Quand</th></tr></thead>
+      <tbody>${rowsHtml.join("") || '<tr><td colspan="6" class="cell-empty">Aucun token pour cette stratégie</td></tr>'}</tbody>
     </table>
   </td>`;
   row.after(detail);
@@ -379,16 +395,12 @@ function renderMeta() {
   const n = simHistory.length;
   const sum = simHistory.reduce((s, t) => s + t.pnlPct, 0);
   const wins = simHistory.filter((t) => t.pnlPct >= 0).length;
-  const sumCls = sum >= 0 ? "pos" : "neg";
-  const best = bestCombo
-    ? bestCombo.replace("_", "% → +") + "%"
-    : "—";
   simMeta.innerHTML =
     `<span class="chip">${sims.size} token(s) suivi(s)</span>` +
     `<span class="chip">${n} trades simulés</span>` +
     `<span class="chip">Réussite ${n ? ((wins / n) * 100).toFixed(0) : 0}%</span>` +
-    `<span class="chip">P&L cumulé <b class="${sumCls}">${sum >= 0 ? "+" : ""}${sum.toFixed(0)}%</b></span>` +
-    `<span class="chip">Meilleure combo <b>${best}</b></span>` +
+    `<span class="chip">P&L cumulé <b class="${sum >= 0 ? "pos" : "neg"}">${sum >= 0 ? "+" : ""}${sum.toFixed(0)}%</b></span>` +
+    `<span class="chip">Meilleure stratégie <b>${escapeHtml(bestCombo ? stratName(bestCombo) : "—")}</b></span>` +
     `<button type="button" id="sim-reset" class="sim-reset">Réinitialiser</button>`;
 }
 
