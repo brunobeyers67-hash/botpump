@@ -67,9 +67,26 @@ async function pumpTrade(body: Record<string, unknown>): Promise<{ signature?: s
   }
 }
 
-// The wallet bought `mint` at `refMc` (SOL market cap), spending `walletSol`.
-// Mirror with a real buy sized at walletSol / divisor.
-export async function onWalletBuy(mint: string, refMc: number | undefined, walletSol: number | undefined): Promise<void> {
+// Which pool a token is on changes at migration (bonding curve -> AMM/Raydium).
+// We mirror the wallet's pool, and fall back across venues if a tx reverts
+// because the curve migrated between the quote and our execution.
+const dedupe = (a: string[]) => [...new Set(a)];
+const venueError = (e: string) => /6005|6004|migrat|bonding curve|ExceededSlippage|not found|no pool/i.test(e);
+const positionPool = new Map<string, string>(); // mint -> pool used at buy
+
+async function tradeWithFallback(base: Record<string, unknown>, pools: string[]): Promise<{ signature?: string; error?: string; pool?: string }> {
+  let last: { signature?: string; error?: string } = { error: "aucun pool" };
+  for (const pool of pools) {
+    last = await pumpTrade({ ...base, pool });
+    if (!last.error) return { ...last, pool };
+    if (!venueError(last.error)) return last; // genuine error (funds, etc.): stop retrying
+  }
+  return last;
+}
+
+// The wallet bought `mint` at `refMc`, spending `walletSol`, on `pool`.
+// Mirror with a real buy sized at walletSol / divisor, on the same venue.
+export async function onWalletBuy(mint: string, refMc: number | undefined, walletSol: number | undefined, pool?: string): Promise<void> {
   if (!enabled || positions.has(mint) || refMc == null) return;
   if (!(walletSol && walletSol > 0)) return; // need the wallet's buy size to scale ours
   if (positions.size >= MAX_POSITIONS) { notify(`⚠️ Max positions (${MAX_POSITIONS}) atteint — achat de ${short(mint)} ignoré.`); return; }
@@ -80,13 +97,17 @@ export async function onWalletBuy(mint: string, refMc: number | undefined, walle
 
   // Reserve the slot immediately to avoid double-buys from rapid events.
   positions.set(mint, openPosition(currentStrategy(), refMc, Date.now()));
-  const r = await pumpTrade({ action: "buy", mint, amount, denominatedInSol: "true", slippage: SLIPPAGE, priorityFee: PRIORITY_FEE, pool: "auto" });
+  const r = await tradeWithFallback(
+    { action: "buy", mint, amount, denominatedInSol: "true", slippage: SLIPPAGE, priorityFee: PRIORITY_FEE },
+    dedupe([pool || "auto", "auto", "pump-amm", "raydium"])
+  );
   if (r.error) {
     positions.delete(mint);
     notify(`❌ Achat ${short(mint)} échoué: ${r.error}`);
     return;
   }
-  notify(`🟩 ACHAT ${amount} SOL (wallet ${walletSol.toFixed(3)} ÷ ${divisor}) · ${short(mint)} · ${currentName()}\nhttps://solscan.io/tx/${r.signature}`);
+  positionPool.set(mint, r.pool ?? "auto");
+  notify(`🟩 ACHAT ${amount} SOL (wallet ${walletSol.toFixed(3)} ÷ ${divisor}) · ${short(mint)} · ${r.pool} · ${currentName()}\nhttps://solscan.io/tx/${r.signature}`);
 }
 
 // New price for a held token: evaluate exits and sell if triggered.
@@ -108,7 +129,12 @@ export async function onTrackEnd(mint: string): Promise<void> {
 }
 
 async function executeSell(mint: string, pct: number, reason: string, pnlPct: number): Promise<void> {
-  const r = await pumpTrade({ action: "sell", mint, amount: `${Math.min(100, Math.round(pct))}%`, denominatedInSol: "false", slippage: SLIPPAGE, priorityFee: PRIORITY_FEE, pool: "auto" });
+  const buyPool = positionPool.get(mint) ?? "auto";
+  const r = await tradeWithFallback(
+    { action: "sell", mint, amount: `${Math.min(100, Math.round(pct))}%`, denominatedInSol: "false", slippage: SLIPPAGE, priorityFee: PRIORITY_FEE },
+    dedupe([buyPool, "auto", "pump-amm", "raydium"])
+  );
+  if (pct >= 100) positionPool.delete(mint);
   if (r.error) { notify(`❌ Vente ${short(mint)} (${reason}) échouée: ${r.error}`); return; }
   notify(`🟥 VENTE ${Math.round(pct)}% · ${short(mint)} · ${reason} · ~${pnlPct >= 0 ? "+" : ""}${pnlPct.toFixed(1)}%\nhttps://solscan.io/tx/${r.signature}`);
 }

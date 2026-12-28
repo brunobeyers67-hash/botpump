@@ -93,7 +93,7 @@ walletFeed.handlers(
     // feed every price to open positions so they exit per the chosen strategy.
     void trader.onPrice(trade.mint, trade.marketCapSol as number, Date.now());
     if (trade.txType === "buy" && [...walletWatching.values()].includes(trade.traderPublicKey)) {
-      void trader.onWalletBuy(trade.mint, trade.marketCapSol, trade.solAmount);
+      void trader.onWalletBuy(trade.mint, trade.marketCapSol, trade.solAmount, trade.pool);
     }
   },
   (notice) => {
