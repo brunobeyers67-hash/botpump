@@ -81,17 +81,18 @@ export function openPosition(strategy: Strategy, entryMc: number, now: number): 
   return { strategy, entryMc, peak: entryMc, entryTs: now, remaining: 1, beHit: false, legFilled: strategy.legs.map(() => false) };
 }
 
-// Evaluate a price update. Returns a sell instruction (percentage of CURRENT
-// holdings to sell + whether the position is now fully closed), or null.
-export function stepPosition(p: Position, mc: number, now: number): { sellPct: number; closed: boolean; reason: string } | null {
+// Evaluate a price update. Returns how much of THIS position (fraction of its
+// original size) to sell now + whether it is fully closed, or null. The caller
+// converts the fraction to a % of the wallet's total holdings of the mint.
+export function stepPosition(p: Position, mc: number, now: number): { sellFrac: number; closed: boolean; reason: string } | null {
   const s = p.strategy;
   p.peak = Math.max(p.peak, mc);
   const chg = (mc / p.entryMc - 1) * 100;
   const peakChg = (p.peak / p.entryMc - 1) * 100;
   if (s.be != null && !p.beHit && peakChg >= s.be) p.beHit = true;
 
-  // Hard stop-loss dumps everything.
-  if (s.sl != null && chg <= -s.sl) { p.remaining = 0; return { sellPct: 100, closed: true, reason: "sl" }; }
+  // Hard stop-loss dumps everything remaining.
+  if (s.sl != null && chg <= -s.sl) { const f = p.remaining; p.remaining = 0; return { sellFrac: f, closed: true, reason: "sl" }; }
 
   // Partial take-profit legs.
   let soldFrac = 0;
@@ -99,15 +100,14 @@ export function stepPosition(p: Position, mc: number, now: number): { sellPct: n
     if (!p.legFilled[i] && chg >= s.legs[i].tp - 1e-9) { soldFrac += s.legs[i].frac; p.legFilled[i] = true; }
   }
   if (soldFrac > 0) {
-    const before = p.remaining;
     p.remaining = Math.max(0, p.remaining - soldFrac);
-    if (p.remaining <= 1e-9) { p.remaining = 0; return { sellPct: 100, closed: true, reason: s.legs.length > 1 ? "ladder" : "tp" }; }
-    return { sellPct: Math.min(100, (soldFrac / before) * 100), closed: false, reason: "tp-partiel" };
+    if (p.remaining <= 1e-9) { p.remaining = 0; return { sellFrac: soldFrac, closed: true, reason: s.legs.length > 1 ? "ladder" : "tp" }; }
+    return { sellFrac: soldFrac, closed: false, reason: "tp-partiel" };
   }
 
   // Exits on the remaining position.
-  if (p.beHit && mc <= p.entryMc) { p.remaining = 0; return { sellPct: 100, closed: true, reason: "be" }; }
-  if (s.trail != null && (s.trailArm == null || peakChg >= s.trailArm) && mc <= p.peak * (1 - s.trail / 100)) { p.remaining = 0; return { sellPct: 100, closed: true, reason: "trail" }; }
-  if (s.timeSec != null && now - p.entryTs >= s.timeSec * 1000) { p.remaining = 0; return { sellPct: 100, closed: true, reason: "time" }; }
+  if (p.beHit && mc <= p.entryMc) { const f = p.remaining; p.remaining = 0; return { sellFrac: f, closed: true, reason: "be" }; }
+  if (s.trail != null && (s.trailArm == null || peakChg >= s.trailArm) && mc <= p.peak * (1 - s.trail / 100)) { const f = p.remaining; p.remaining = 0; return { sellFrac: f, closed: true, reason: "trail" }; }
+  if (s.timeSec != null && now - p.entryTs >= s.timeSec * 1000) { const f = p.remaining; p.remaining = 0; return { sellFrac: f, closed: true, reason: "time" }; }
   return null;
 }
