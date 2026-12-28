@@ -44,8 +44,34 @@ const STRATEGIES = [
   { id: "moon", name: "Moonshot +150 / −25", entry: "now", tp: 150, sl: 25 },
   { id: "trailXL", name: "Trailing XL 35%", entry: "now", trail: 35 },
   { id: "hf", name: "Scalp HF +8 / −5", entry: "now", tp: 8, sl: 5 },
-  { id: "dip7", name: "Dip −7 scalp +15 / −7", entry: "dip", epct: -7, tp: 15, sl: 7 }
+  { id: "dip7", name: "Dip −7 scalp +15 / −7", entry: "dip", epct: -7, tp: 15, sl: 7 },
+
+  // 20 more, inspired by recurring patterns in public pump.fun bots:
+  // laddered/partial take-profits (legs), armed trailing stops (trailArm),
+  // moonbags (legs < 100% + a trailing remainder) and momentum/breakout entries.
+  { id: "lad40_120", name: "Ladder +40/+120 (50/50)", entry: "now", legs: [{ tp: 40, frac: 0.5 }, { tp: 120, frac: 0.5 }], sl: 16 },
+  { id: "lad25_40", name: "Ladder +25/+40 (50/50)", entry: "now", legs: [{ tp: 25, frac: 0.5 }, { tp: 40, frac: 0.5 }], sl: 12 },
+  { id: "tide", name: "Tide Rider +80/+200/10×", entry: "now", legs: [{ tp: 80, frac: 1 / 3 }, { tp: 200, frac: 1 / 3 }, { tp: 900, frac: 1 / 3 }], sl: 20 },
+  { id: "lad90_220", name: "Ladder +90/+220 (50/50)", entry: "now", legs: [{ tp: 90, frac: 0.5 }, { tp: 220, frac: 0.5 }], sl: 20 },
+  { id: "moon75", name: "Moonbag 75% @+50, reste trail 40", entry: "now", legs: [{ tp: 50, frac: 0.75 }], trail: 40, trailArm: 50, sl: 15 },
+  { id: "lad30_60_120", name: "3 paliers +30/+60/+120", entry: "now", legs: [{ tp: 30, frac: 1 / 3 }, { tp: 60, frac: 1 / 3 }, { tp: 120, frac: 1 / 3 }], sl: 15 },
+  { id: "bank_run", name: "Bank 50% @+20 puis trail 25", entry: "now", legs: [{ tp: 20, frac: 0.5 }], trail: 25, sl: 10 },
+  { id: "dbl_moon", name: "50% @+100, 25% @+300, reste trail 50", entry: "now", legs: [{ tp: 100, frac: 0.5 }, { tp: 300, frac: 0.25 }], trail: 50, trailArm: 100, sl: 20 },
+  { id: "armtr20", name: "Trailing armé +20 / 15%", entry: "now", trailArm: 20, trail: 15, sl: 12 },
+  { id: "armtr30", name: "Trailing armé +30 / 20%", entry: "now", trailArm: 30, trail: 20, sl: 15 },
+  { id: "armtr50", name: "Trailing armé +50 / 25%", entry: "now", trailArm: 50, trail: 25, sl: 15 },
+  { id: "brk20lad", name: "Breakout +20 → ladder +50/+150", entry: "breakout", epct: 20, legs: [{ tp: 50, frac: 0.5 }, { tp: 150, frac: 0.5 }], sl: 20 },
+  { id: "brk30tr", name: "Breakout +30 trailing armé 20", entry: "breakout", epct: 30, trailArm: 40, trail: 20, sl: 15 },
+  { id: "brk8sc", name: "Breakout +8 scalp +15/−8", entry: "breakout", epct: 8, tp: 15, sl: 8 },
+  { id: "brk50moon", name: "Breakout +50 moonshot +200", entry: "breakout", epct: 50, tp: 200, sl: 25, trail: 40, trailArm: 80 },
+  { id: "dip10lad", name: "Dip −10 → ladder +30/+80", entry: "dip", epct: -10, legs: [{ tp: 30, frac: 0.5 }, { tp: 80, frac: 0.5 }], sl: 12 },
+  { id: "dip20moon", name: "Dip −20 → moonbag 70% @+50", entry: "dip", epct: -20, legs: [{ tp: 50, frac: 0.7 }], trail: 35, trailArm: 50 },
+  { id: "be15lad", name: "Breakeven +15 + ladder +40/+100", entry: "now", be: 15, legs: [{ tp: 40, frac: 0.5 }, { tp: 100, frac: 0.5 }] },
+  { id: "sc_be_run", name: "Scalp 50% @+15, breakeven, trail 18", entry: "now", legs: [{ tp: 15, frac: 0.5 }], be: 15, trail: 18, sl: 8 },
+  { id: "safe10_25", name: "Prudent +10/+25 (50/50), SL −7", entry: "now", legs: [{ tp: 10, frac: 0.5 }, { tp: 25, frac: 0.5 }], sl: 7 }
 ];
+// Normalize: a plain take-profit becomes a single 100% leg; otherwise legs = [].
+for (const s of STRATEGIES) s.legs = s.legs ?? (s.tp != null ? [{ tp: s.tp, frac: 1 }] : []);
 const sims = new Map();
 
 // Closed simulations are recorded server-side (SQLite). The server sends the
@@ -225,9 +251,20 @@ function updateScanned() {
 
 function startSim(mint, buyMc) {
   const strats = {};
-  for (const s of STRATEGIES) strats[s.id] = { status: "waiting", entryMc: null, peak: null, entryTs: 0, beHit: false };
+  for (const s of STRATEGIES) {
+    strats[s.id] = { status: "waiting", entryMc: null, peak: null, entryTs: 0, beHit: false, remaining: 1, realized: 0, legFilled: [] };
+  }
   sims.set(mint, { mint, refMc: buyMc ?? null, currentMc: buyMc ?? null, strats });
   renderGrid();
+}
+
+// Close the remaining position of a strategy at `price` and record the total
+// realized P&L (weighted across any partial take-profit legs already hit).
+function finalizeSim(mint, s, st, price, reason) {
+  st.realized += st.remaining * ((price / st.entryMc - 1) * 100);
+  st.remaining = 0;
+  st.status = "closed";
+  recordResult(s.id, { mint, entryMc: st.entryMc, exitMc: price, pnlPct: st.realized, reason });
 }
 
 function updateSim(mint, mc, ts) {
@@ -250,25 +287,37 @@ function updateSim(mint, mc, ts) {
       st.entryMc = s.entry === "now" ? sim.refMc : mc; // "now" enters at the wallet's buy MC
       st.peak = mc;
       st.entryTs = now;
+      st.legFilled = s.legs.map(() => false);
       continue; // don't evaluate exits on the entry tick
     }
 
     // open position
     st.peak = Math.max(st.peak, mc);
     const chg = (mc / st.entryMc - 1) * 100;
-    if (s.be != null && !st.beHit && (st.peak / st.entryMc - 1) * 100 >= s.be) st.beHit = true;
+    const peakChg = (st.peak / st.entryMc - 1) * 100;
+    if (s.be != null && !st.beHit && peakChg >= s.be) st.beHit = true;
 
-    let exit = null;
-    if (s.sl != null && chg <= -s.sl) exit = { price: mc, reason: "sl" };
-    else if (st.beHit && mc <= st.entryMc) exit = { price: st.entryMc, reason: "be" };
-    else if (s.tp != null && chg >= s.tp) exit = { price: st.entryMc * (1 + s.tp / 100), reason: "tp" };
-    else if (s.trail != null && mc <= st.peak * (1 - s.trail / 100)) exit = { price: mc, reason: "trail" };
-    else if (s.timeSec != null && now - st.entryTs >= s.timeSec * 1000) exit = { price: mc, reason: "time" };
+    // 1) Hard stop-loss dumps everything.
+    if (s.sl != null && chg <= -s.sl) { finalizeSim(mint, s, st, mc, "sl"); continue; }
 
-    if (exit) {
-      st.status = "closed";
-      recordResult(s.id, { mint, entryMc: st.entryMc, exitMc: exit.price, pnlPct: (exit.price / st.entryMc - 1) * 100, reason: exit.reason });
+    // 2) Partial take-profit legs (sell a fraction at each target).
+    for (let i = 0; i < s.legs.length; i++) {
+      if (!st.legFilled[i] && chg >= s.legs[i].tp) {
+        st.realized += s.legs[i].frac * s.legs[i].tp;
+        st.remaining -= s.legs[i].frac;
+        st.legFilled[i] = true;
+      }
     }
+    if (st.remaining <= 1e-9) {
+      st.remaining = 0; st.status = "closed";
+      recordResult(s.id, { mint, entryMc: st.entryMc, exitMc: st.entryMc * (1 + chg / 100), pnlPct: st.realized, reason: s.legs.length > 1 ? "ladder" : "tp" });
+      continue;
+    }
+
+    // 3) Exits on the remaining position: breakeven, trailing, time.
+    if (st.beHit && mc <= st.entryMc) { finalizeSim(mint, s, st, st.entryMc, "be"); continue; }
+    if (s.trail != null && (s.trailArm == null || peakChg >= s.trailArm) && mc <= st.peak * (1 - s.trail / 100)) { finalizeSim(mint, s, st, mc, "trail"); continue; }
+    if (s.timeSec != null && now - st.entryTs >= s.timeSec * 1000) { finalizeSim(mint, s, st, mc, "time"); continue; }
   }
 }
 
@@ -278,9 +327,7 @@ function endSim(mint) {
   if (!sim) return;
   for (const s of STRATEGIES) {
     const st = sim.strats[s.id];
-    if (st.status === "open") {
-      recordResult(s.id, { mint, entryMc: st.entryMc, exitMc: sim.currentMc, pnlPct: (sim.currentMc / st.entryMc - 1) * 100, reason: "end" });
-    }
+    if (st.status === "open") finalizeSim(mint, s, st, sim.currentMc, "end");
   }
   sims.delete(mint);
   renderGrid();
@@ -297,8 +344,8 @@ const signedPct = (v) => `${v >= 0 ? "+" : ""}${v.toFixed(Math.abs(v) >= 10 ? 0 
 const pnlCls = (v) => (v >= 0 ? "pos" : "neg");
 
 const REASON_LABELS = {
-  tp: ["TP atteint", "tp"], sl: ["Stop-loss", "sell"], trail: ["Trailing stop", "tp"],
-  time: ["Temps écoulé", "sell"], be: ["Breakeven", "sell"], end: ["Fin fenêtre", "sell"]
+  tp: ["TP atteint", "tp"], ladder: ["Ladder complet", "tp"], sl: ["Stop-loss", "sell"],
+  trail: ["Trailing stop", "tp"], time: ["Temps écoulé", "sell"], be: ["Breakeven", "sell"], end: ["Fin fenêtre", "sell"]
 };
 const stratName = (id) => STRATEGIES.find((s) => s.id === id)?.name ?? id;
 
@@ -368,8 +415,10 @@ simRows.addEventListener("click", (event) => {
     const st = sim.strats[combo];
     if (!st) continue;
     if (st.status === "open") {
-      const pnl = (sim.currentMc / st.entryMc - 1) * 100;
-      rowsHtml.push(`<tr><td>${padreLink(mint)}</td><td><span class="status status-open">En position</span></td><td class="num">${mcText(st.entryMc)}</td><td class="num">${mcText(sim.currentMc)}</td><td class="num ${pnlCls(pnl)}">${signedPct(pnl)}</td><td>en cours</td></tr>`);
+      // Blended P&L: realized from filled legs + unrealized on the remaining size.
+      const pnl = st.realized + st.remaining * ((sim.currentMc / st.entryMc - 1) * 100);
+      const partial = st.remaining < 1 ? ` <small>${Math.round(st.remaining * 100)}% restant</small>` : "";
+      rowsHtml.push(`<tr><td>${padreLink(mint)}</td><td><span class="status status-open">En position${partial}</span></td><td class="num">${mcText(st.entryMc)}</td><td class="num">${mcText(sim.currentMc)}</td><td class="num ${pnlCls(pnl)}">${signedPct(pnl)}</td><td>en cours</td></tr>`);
     } else if (st.status === "waiting") {
       rowsHtml.push(`<tr><td>${padreLink(mint)}</td><td><span class="status status-wait">En attente d'entrée</span></td><td class="num">—</td><td class="num">${mcText(sim.currentMc)}</td><td class="num">—</td><td>en cours</td></tr>`);
     }
