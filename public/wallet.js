@@ -302,7 +302,7 @@ function updateSim(mint, mc, ts) {
 
     // 2) Partial take-profit legs (sell a fraction at each target).
     for (let i = 0; i < s.legs.length; i++) {
-      if (!st.legFilled[i] && chg >= s.legs[i].tp) {
+      if (!st.legFilled[i] && chg >= s.legs[i].tp - 1e-9) {
         st.realized += s.legs[i].frac * s.legs[i].tp;
         st.remaining -= s.legs[i].frac;
         st.legFilled[i] = true;

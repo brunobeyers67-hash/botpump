@@ -7,6 +7,8 @@ import type { PumpFunEvent } from "./types.js";
 import { OnchainSource } from "./sources/onchain.js";
 import { PumpPortalWalletFeed } from "./sources/pumpportal-wallet.js";
 import { saveCreation, loadCreations, saveTrade, saveSimTrade, loadSimTrades, clearSimTrades } from "./db.js";
+import * as trader from "./trader.js";
+import { startTelegram, sendTelegram } from "./telegram.js";
 
 interface SimTradeMsg {
   combo?: string; mint?: string; entryMc?: number; exitMc?: number;
@@ -49,6 +51,7 @@ function startTracking(mint: string): void {
 function endTracking(mint: string): void {
   trackTimers.delete(mint);
   walletFeed.unwatchToken(mint);
+  void trader.onTrackEnd(mint); // close any open real position at market
   const message = JSON.stringify({ type: "tokenTrackEnd", mint });
   for (const [client, mints] of tokenScans) {
     if (mints.delete(mint) && client.readyState === WebSocket.OPEN) client.send(message);
@@ -84,6 +87,13 @@ walletFeed.handlers(
 
       // 2) A trade (by anyone) of a token the wallet currently holds.
       if (tokenScans.get(client)?.has(trade.mint)) client.send(tokenMsg);
+    }
+
+    // Real trading (global, OFF by default): mirror watched-wallet buys and
+    // feed every price to open positions so they exit per the chosen strategy.
+    void trader.onPrice(trade.mint, trade.marketCapSol as number, Date.now());
+    if (trade.txType === "buy" && [...walletWatching.values()].includes(trade.traderPublicKey)) {
+      void trader.onWalletBuy(trade.mint, trade.marketCapSol);
     }
   },
   (notice) => {
@@ -300,6 +310,15 @@ setInterval(() => {
     if (client.readyState === WebSocket.OPEN) client.send(message);
   }
 }, 1_500);
+
+// Telegram control for real trading (OFF by default; only the authorized chat).
+trader.setNotifier((text) => void sendTelegram(text));
+startTelegram({
+  on: () => trader.setEnabled(true),
+  off: () => trader.setEnabled(false),
+  setStrategy: (id) => trader.setStrategy(id),
+  status: () => trader.status()
+});
 
 server.listen(PORT, () => {
   console.log(`pump.fun live is running at http://localhost:${PORT}`);
