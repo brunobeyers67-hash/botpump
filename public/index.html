@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>pump.fun live</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <main>
+      <header>
+        <div>
+          <p class="eyebrow"><span id="status-dot"></span><span id="status">Connecting</span></p>
+          <h1>pump.fun <em>live</em></h1>
+          <p class="subtitle">Fresh launches, trades, and migrations as they happen.</p>
+        </div>
+        <div class="head-right">
+          <a href="/wallet.html" class="page-link">Wallet scanner →</a>
+          <button id="scan-toggle" type="button" class="scan off" aria-pressed="false">▶ Scan OFF</button>
+          <p id="count" class="count">0 events</p>
+        </div>
+      </header>
+
+      <nav class="filters" aria-label="Event filters">
+        <button class="active" data-filter="all">All</button>
+        <button data-filter="mayhem">⚡ Mayhem</button>
+        <button data-filter="classic">Classic</button>
+        <button data-filter="risky">⚠️ Rug risk</button>
+      </nav>
+
+      <section class="feed-wrap">
+        <table>
+          <thead><tr><th>Event</th><th>Mode</th><th>Token</th><th>Trader</th><th>Activity</th><th>MC</th><th title="Tokens achetés dans la 1ʳᵉ seconde (snipe/bundle)">1s Buy</th><th>When</th></tr></thead>
+          <tbody id="feed"></tbody>
+        </table>
+        <p id="empty">Waiting for pump.fun activity…</p>
+      </section>
+    </main>
+
+    <div id="detail-backdrop" class="detail-backdrop" hidden></div>
+    <aside id="detail" class="detail" hidden aria-label="Token activity">
+      <header class="detail-head">
+        <div class="detail-id">
+          <h2 id="detail-title">Token</h2>
+          <a id="detail-copy" class="ca-link" target="_blank" rel="noreferrer" title="Trader sur Padre"></a>
+        </div>
+        <button type="button" id="detail-close" class="detail-close" aria-label="Close">×</button>
+      </header>
+      <div id="detail-stats" class="detail-stats"></div>
+      <div class="detail-scroll">
+        <table class="detail-table">
+          <thead><tr><th>Event</th><th>SOL</th><th>Tokens</th><th>Trader</th><th>When</th></tr></thead>
+          <tbody id="detail-body"></tbody>
+        </table>
+        <p id="detail-empty">Aucune activité pour l'instant.</p>
+      </div>
+    </aside>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

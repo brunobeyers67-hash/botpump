@@ -4,30 +4,48 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Statut
 
-Projet `pumpfun` — démarrage. Stack prévue : **TypeScript / Node.js**. Le dépôt est encore vide ; ce fichier sera enrichi au fur et à mesure que le code est écrit.
+Flux live des **créations de tokens pump.fun**, lues directement on-chain sur Solana et poussées vers un front web temps réel. Stack **TypeScript / Node.js**.
 
 ## Stack
 
-- Runtime : Node.js
-- Langage : TypeScript
+- Runtime : Node.js (ESM, `"type": "module"`)
+- Langage : TypeScript (sorties compilées dans `dist/`)
+- Serveur : Express (statique `public/`) + `ws` (WebSocket serveur `/ws` et clients sortants)
+- Front : HTML/CSS/JS statique, sans build (`public/`)
 
 ## Commandes
 
-_(À compléter une fois le `package.json` et les scripts créés.)_
-
 - Install : `npm install`
-- Build : _à définir_ (ex. `npm run build`)
-- Lint : _à définir_ (ex. `npm run lint`)
-- Tests : _à définir_ (ex. `npm test`)
-- Test unique : _à définir_ (ex. `npm test -- <pattern>`)
+- Dev (watch) : `npm run dev` — lance `src/server.ts` via `tsx watch`
+- Build : `npm run build` — `tsc` vers `dist/`
+- Start (prod) : `npm start` — `node dist/server.js`
+- Typecheck : `npm run typecheck` — `tsc --noEmit` (sert de vérif principale, pas de lint ni de tests pour l'instant)
+
+### Variables d'environnement
+
+- `PORT` — port HTTP (défaut `3000`).
+- `SOLANA_RPC_WS` — endpoint RPC Solana WebSocket (défaut `wss://api.mainnet-beta.solana.com`). Interchangeable avec n'importe quel RPC (un free-tier type Helius est plus robuste si le RPC public rate-limite).
 
 ## Architecture
 
-_(À compléter dès que la structure du code existe : modules principaux, flux de données, intégrations externes.)_
+Flux de données : **RPC Solana → source → serveur → navigateur**.
+
+- `src/types.ts` — `PumpFunEvent` (le modèle d'événement unifié) et `PumpFunEventKind` (`new_token` | `trade` | `migration`).
+- `src/sources/source.ts` — interface `PumpFunSource` (`start(onEvent)` / `stop()`).
+- `src/sources/onchain.ts` — **source active** `OnchainSource`. S'abonne via `logsSubscribe` (filtre `mentions` = programme pump.fun `6EF8…F6P`) sur le RPC Solana, déduplique par signature, et décode trois events Anchor depuis les lignes `Program data:` (repérés par discriminant) : `CreateEvent` → `new_token`, `TradeEvent` (`vdt/007mYe4=`) → `trade` (buy/sell, SOL en lamports/1e9, tokens en raw/1e6), `CompleteEvent` (`X3JhnNQumAg=`) → `migration` (bond). Émet ~35 trades/s. Reconnexion avec backoff, heartbeat de diagnostic.
+- `src/sources/pumpportal.ts` — ancienne source `PumpPortalSource` (WebSocket PumpPortal). **Non utilisée** : conservée pour référence. Captait ~5× moins de créations que la lecture on-chain et dépendait d'un tiers.
+- `src/server.ts` — instancie la source. Les `new_token` alimentent le **flux principal** (buffer de 200, rejoué aux nouveaux clients, diffusé à tous via `/ws`). Les `trade`/`migration` ne sont PAS diffusés en masse : ils remplissent un **historique par mint** borné (`histories`, ~400 derniers tokens × 300 events). Protocole WS : `{t:"watch",mint}` → `{type:"history"}` puis `{type:"detail"}` en direct pour ce mint ; `{t:"unwatch"}` arrête. **Market cap temps réel** : MC en SOL (on-chain, depuis les réserves) suivi par mint et diffusé en ticks throttlés (`{type:"mc",solUsd,prices}`, 1,5 s) avec le prix SOL/USD (CoinGecko, poll 30 s). **Scanner de wallet** : `{t:"watchWallet",wallet}` → chaque trade de ce wallet poussé en `{type:"walletTrade"}` (source : PumpPortal `subscribeAccountTrade`, payante) ; `{t:"unwatchWallet"}` arrête. **Suivi du token** (`tokenScans` + `tokenScanRefs`) : quand le wallet ACHÈTE un token, le serveur fait `walletFeed.watchToken(mint)` → **PumpPortal `subscribeTokenTrade`** (MC fiable), pas l'on-chain : le décodage AMM on-chain donnait des MC peu fiables (mauvaise attribution sur tx multi-hop). Chaque trade du token (de n'importe qui) est routé en `{type:"tokenTrade"}` vers le client ; arrêt (`unwatchToken`) quand le wallet VEND (refcount multi-clients). **Décision** : page principale/live feed = 100 % on-chain ; page wallet (trades wallet + trades tokens + simulations) = PumpPortal (clé payante). `OnchainSource.watchToken`/`decodePumpSwapTrade` restent dans le code (plus utilisés par le wallet) au cas où. Le routage (wallet vs token) se fait dans le handler `walletFeed.handlers` par `traderPublicKey`/`mint`. Le **MC est affiché à chaque trade** sur la page wallet (colonne MC, en USD via le prix SOL des ticks `mc` — bonding curve depuis les réserves virtuelles, AMM depuis les réserves du pool ; les trades du wallet eux-mêmes portent le `marketCapSol` de PumpPortal). Sert aussi `public/` en statique.
+- `public/` — **page principale** : `index.html` + `app.js` (flux créations ; colonne **MC $** live ; clic token → panneau `#detail` timeline + stats ; filtres All/Mayhem/Classic ; bouton on/off `#scan-toggle` qui gèle l'arrivée de nouveaux tokens côté client). **page scanner** : `wallet.html` + `wallet.js` (adresse par défaut pré-remplie, scan auto ; affiche les achats/ventes du wallet + stats + MC par trade ; section « tokens détenus » = trades on-chain des tokens achetés ; section **« Simulation d'achat »** = paper-trading **client-only** : stratégie provisoire `DROP_TRIGGER`=−5 % — à l'achat du wallet on attend que le MC baisse de 5 %, on simule un achat (fill exactement à −5 %), on clôture quand le wallet vend ; P&L par position affiché. **Tous les MC viennent de PumpPortal** — la réf = le MC du **buy du wallet** (`walletTrade.marketCapSol`), l'entrée = réf×0,95, l'actuel = trades du token (`tokenTrade` PumpPortal). MC affiché en **USD** = `marketCapSol × prix SOL` (formule pump.fun confirmée : MC = prix×1Md supply en SOL, puis × prix SOL ; les USD suivent le prix SOL). Prix SOL = ticks `mc` du serveur (CoinGecko). Tout écart résiduel vs pump.fun = uniquement la source de prix SOL (CoinGecko/Binance ≈ concordants). **Grille multi-stratégies** : `ENTRIES` (−2/−7/−10/−20 %) × `EXITS` take-profit (+7/+10/+15/+20/+30/+50 %) = 24 combos par token (entrée à −E % de la réf, TP à +X % de l'entrée, clôture au marché si le wallet vend avant). Résultat **total cumulé par combo** dans une grille entrées×sorties (`#sim-grid`), **persisté** (localStorage `pumpfun-sim-history`) + bouton réinitialiser. `style.css` partagé.
+
+Décision non évidente : on lit toute l'activité **directement on-chain** (pas via un fournisseur de données tiers). Seuls tiers = un endpoint RPC (gratuit, swappable via `SOLANA_RPC_WS`) et **CoinGecko** pour le seul prix SOL/USD (gratuit, sans clé ; choisi plutôt que l'oracle Pyth on-chain pour la simplicité — le MC en SOL, lui, reste 100 % on-chain). Le décodage repose sur les discriminants Anchor et l'ordre borsh des champs ; si le programme pump.fun change un event, adapter les `decode*Event` dans `onchain.ts`. Les trades ne transitent jamais en masse vers le navigateur (débit trop élevé) : seul le token ouvert dans le panneau reçoit ses events en direct via le protocole `watch`/`detail`.
+
+Détection « Mayhem » : le flag est décodé **directement on-chain** depuis la CreateEvent (octet booléen après les réserves + un pubkey, offset `aprèsCreator + 72`). Localisé empiriquement en corrélant avec l'`is_mayhem_mode` de PumpPortal (32/32 concordants). Si le layout de l'event change, réajuster l'offset dans `decodeCreateEvent`.
+
+Détection « rug risk » (`server.ts`) : **un seul signal** — un bundle/snipe lourd. On somme les tokens achetés dans la **1ʳᵉ seconde** après création (fenêtre `SNIPE_WINDOW_MS`, via `createdAt`/`firstSecBuy`), toujours affiché en M dans la colonne « 1s Buy ». Si ce total dépasse `SNIPE_RISK_TOKENS` (100M), le mint est flaggé `risk: ["bundle"]` (poussé dans les ticks `mc`). Front : disclaimer « ⚠️ Rug? » + ligne surlignée + filtre `risky` uniquement pour ces tokens. (Les anciens signaux `dev_sold`/`dump` ont été retirés.)
 
 ## Notes
 
-- Mettre à jour ce fichier quand : les scripts npm sont définis, la structure des dossiers se stabilise, ou une décision d'architecture non évidente est prise.
+- Mettre à jour ce fichier quand : la structure des dossiers change, une source de données est ajoutée/retirée, ou une décision d'architecture non évidente est prise.
 
 
 ## Delegations

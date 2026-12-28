@@ -1,0 +1,286 @@
+import "./env.js"; // Must be first: loads .env before other modules read process.env.
+import express from "express";
+import { createServer } from "node:http";
+import { WebSocket, WebSocketServer } from "ws";
+
+import type { PumpFunEvent } from "./types.js";
+import { OnchainSource } from "./sources/onchain.js";
+import { PumpPortalWalletFeed } from "./sources/pumpportal-wallet.js";
+
+const PORT = Number(process.env.PORT ?? 3000);
+const MAX_EVENTS = 200; // Creations kept for the main feed (replayed to new clients).
+const HISTORY_MINTS = 400; // How many recent tokens we keep a per-mint timeline for.
+const HISTORY_PER_MINT = 300; // Max events kept per token (newest first).
+
+const feed: PumpFunEvent[] = [];
+// Per-token timeline (create + trades + bond), only for recently created mints.
+const histories = new Map<string, PumpFunEvent[]>();
+// Which mint each connected client is currently viewing in its detail panel.
+const watching = new Map<WebSocket, string>();
+// Which wallet each client is scanning on the wallet page (its trades only).
+// Wallet trades come from PumpPortal (paid API key), not the on-chain feed.
+const walletWatching = new Map<WebSocket, string>();
+// Per client: the mints it is currently scanning on-chain because its tracked
+// wallet bought them (and hasn't sold yet). NOT from PumpPortal — fed on-chain
+// via a per-token logsSubscribe (covers bonding curve AND PumpSwap/AMM).
+const tokenScans = new Map<WebSocket, Set<string>>();
+const tokenScanRefs = new Map<string, number>(); // mint -> #clients scanning (for subscribe/unsubscribe)
+const walletFeed = new PumpPortalWalletFeed();
+
+// Decrement scan refs for all of a client's tokens and unsubscribe orphans.
+function clearClientScans(client: WebSocket): void {
+  const mints = tokenScans.get(client);
+  if (!mints) return;
+  for (const mint of mints) {
+    const refs = (tokenScanRefs.get(mint) ?? 1) - 1;
+    if (refs <= 0) { tokenScanRefs.delete(mint); walletFeed.unwatchToken(mint); }
+    else tokenScanRefs.set(mint, refs);
+  }
+  tokenScans.delete(client);
+}
+
+walletFeed.handlers(
+  (trade) => {
+    // All wallet-page trade data comes from PumpPortal (reliable market cap).
+    const walletMsg = JSON.stringify({ type: "walletTrade", event: trade });
+    const tokenMsg = JSON.stringify({ type: "tokenTrade", event: trade });
+    for (const client of browserServer.clients) {
+      if (client.readyState !== WebSocket.OPEN) continue;
+
+      // 1) The tracked wallet's own trade.
+      if (walletWatching.get(client) === trade.traderPublicKey) {
+        client.send(walletMsg);
+        // Buy => follow that token's trades via PumpPortal (for the simulation);
+        // sell => stop. Ref-counted across clients.
+        let mints = tokenScans.get(client);
+        if (trade.txType === "buy") {
+          if (!mints) tokenScans.set(client, (mints = new Set()));
+          if (!mints.has(trade.mint)) {
+            mints.add(trade.mint);
+            const refs = (tokenScanRefs.get(trade.mint) ?? 0) + 1;
+            tokenScanRefs.set(trade.mint, refs);
+            if (refs === 1) walletFeed.watchToken(trade.mint);
+          }
+        } else if (trade.txType === "sell" && mints?.has(trade.mint)) {
+          mints.delete(trade.mint);
+          const refs = (tokenScanRefs.get(trade.mint) ?? 1) - 1;
+          if (refs <= 0) { tokenScanRefs.delete(trade.mint); walletFeed.unwatchToken(trade.mint); }
+          else tokenScanRefs.set(trade.mint, refs);
+          if (mints.size === 0) tokenScans.delete(client);
+        }
+      }
+
+      // 2) A trade (by anyone) of a token the wallet currently holds.
+      if (tokenScans.get(client)?.has(trade.mint)) client.send(tokenMsg);
+    }
+  },
+  (notice) => {
+    const message = JSON.stringify({ type: "walletError", message: notice });
+    for (const client of browserServer.clients) {
+      if (client.readyState === WebSocket.OPEN && walletWatching.has(client)) client.send(message);
+    }
+  }
+);
+// Latest market cap (in SOL) per tracked mint, and which ones changed since the
+// last broadcast tick — so the browser gets throttled real-time MC updates.
+const marketCaps = new Map<string, number>();
+const mcDirty = new Set<string>();
+
+// Rug-risk tracking. Sole signal: a heavy snipe/bundle — more than
+// SNIPE_RISK_TOKENS bought within the first second after creation.
+const riskByMint = new Map<string, string[]>(); // mint -> risk reason codes
+const createdAt = new Map<string, number>(); // mint -> creation timestamp (ms)
+const firstSecBuy = new Map<string, number>(); // mint -> tokens bought in the first second
+
+const SNIPE_WINDOW_MS = 1_000;
+const SNIPE_RISK_TOKENS = 100_000_000; // >100M tokens sniped in 1s => rug disclaimer
+
+// SOL/USD from a free public price API (CoinGecko), refreshed periodically.
+let solUsd = 0;
+let lastSolUsd = -1;
+const SOL_MINT = "solana";
+
+async function refreshSolPrice(): Promise<void> {
+  try {
+    const res = await fetch(`https://api.coingecko.com/api/v3/simple/price?ids=${SOL_MINT}&vs_currencies=usd`);
+    const json = (await res.json()) as { solana?: { usd?: number } };
+    const price = json?.solana?.usd;
+    if (typeof price === "number" && price > 0) solUsd = price;
+  } catch {
+    // Keep the previous price on failure.
+  }
+}
+void refreshSolPrice();
+setInterval(() => void refreshSolPrice(), 30_000);
+
+const app = express();
+app.use(express.static("public"));
+
+const server = createServer(app);
+const browserServer = new WebSocketServer({ server, path: "/ws" });
+
+browserServer.on("connection", (client) => {
+  // Replay the recent creations so a fresh page isn't empty.
+  for (const event of feed) client.send(JSON.stringify(event));
+
+  // Seed the current MC + risk state for those creations in one snapshot.
+  const prices: Record<string, number> = {};
+  const risk: Record<string, string[]> = {};
+  const snipe: Record<string, number> = {};
+  for (const event of feed) {
+    const mc = marketCaps.get(event.mint);
+    if (mc !== undefined) prices[event.mint] = mc;
+    const reasons = riskByMint.get(event.mint);
+    if (reasons?.length) risk[event.mint] = reasons;
+    const sniped = firstSecBuy.get(event.mint);
+    if (sniped !== undefined) snipe[event.mint] = sniped;
+  }
+  client.send(JSON.stringify({ type: "mc", solUsd, prices, risk, snipe }));
+
+  client.on("message", (raw) => {
+    let msg: { t?: string; mint?: string; wallet?: string };
+    try {
+      msg = JSON.parse(raw.toString());
+    } catch {
+      return;
+    }
+    if (msg.t === "watch" && typeof msg.mint === "string") {
+      watching.set(client, msg.mint);
+      const events = histories.get(msg.mint) ?? [];
+      client.send(JSON.stringify({ type: "history", mint: msg.mint, events }));
+    } else if (msg.t === "unwatch") {
+      watching.delete(client);
+    } else if (msg.t === "watchWallet" && typeof msg.wallet === "string") {
+      const previous = walletWatching.get(client);
+      if (previous && previous !== msg.wallet) walletFeed.unwatchAccount(previous);
+      walletWatching.set(client, msg.wallet);
+      clearClientScans(client); // reset token follow-through for the new wallet
+      // PumpPortal streams live only (no backlog), so reset the client's list.
+      client.send(JSON.stringify({ type: "walletHistory", wallet: msg.wallet, events: [] }));
+      if (walletFeed.enabled) {
+        walletFeed.watchAccount(msg.wallet);
+      } else {
+        client.send(JSON.stringify({ type: "walletError", message: "Clé API PumpPortal requise : définis PUMPPORTAL_API_KEY (clé financée ≥ 0,02 SOL) pour suivre un wallet." }));
+      }
+    } else if (msg.t === "unwatchWallet") {
+      const previous = walletWatching.get(client);
+      if (previous) walletFeed.unwatchAccount(previous);
+      walletWatching.delete(client);
+      clearClientScans(client);
+    }
+  });
+
+  client.on("close", () => {
+    watching.delete(client);
+    const wallet = walletWatching.get(client);
+    if (wallet) walletFeed.unwatchAccount(wallet);
+    walletWatching.delete(client);
+    clearClientScans(client);
+  });
+});
+
+const source = new OnchainSource();
+
+source.start((event) => {
+  if (event.kind === "new_token") {
+    if (typeof event.marketCapSol === "number") {
+      marketCaps.set(event.mint, event.marketCapSol);
+      mcDirty.add(event.mint);
+    }
+    // Start a fresh timeline for this token and bound the number we keep.
+    histories.set(event.mint, [event]);
+    createdAt.set(event.mint, event.timestamp);
+    firstSecBuy.set(event.mint, 0);
+    mcDirty.add(event.mint);
+    if (histories.size > HISTORY_MINTS) {
+      const oldest = histories.keys().next().value;
+      if (oldest !== undefined) {
+        histories.delete(oldest);
+        marketCaps.delete(oldest);
+        riskByMint.delete(oldest);
+        createdAt.delete(oldest);
+        firstSecBuy.delete(oldest);
+      }
+    }
+
+    feed.unshift(event);
+    if (feed.length > MAX_EVENTS) feed.length = MAX_EVENTS;
+
+    const message = JSON.stringify(event);
+    for (const client of browserServer.clients) {
+      if (client.readyState === WebSocket.OPEN) client.send(message);
+    }
+    return;
+  }
+
+  // Trade / bond: only relevant for a token we're already tracking.
+  const timeline = histories.get(event.mint);
+  if (!timeline) return;
+
+  if (typeof event.marketCapSol === "number") {
+    marketCaps.set(event.mint, event.marketCapSol);
+    mcDirty.add(event.mint);
+  }
+  timeline.unshift(event);
+  if (timeline.length > HISTORY_PER_MINT) timeline.length = HISTORY_PER_MINT;
+
+  // Accumulate tokens bought within the first second after creation (snipe/bundle window).
+  const start = createdAt.get(event.mint);
+  if (event.kind === "trade" && event.txType === "buy" && typeof event.tokenAmount === "number"
+    && start !== undefined && event.timestamp - start <= SNIPE_WINDOW_MS) {
+    const total = (firstSecBuy.get(event.mint) ?? 0) + event.tokenAmount;
+    firstSecBuy.set(event.mint, total);
+    mcDirty.add(event.mint);
+    // Sole rug signal: heavy snipe/bundle in the first second.
+    if (total > SNIPE_RISK_TOKENS && !riskByMint.has(event.mint)) {
+      riskByMint.set(event.mint, ["bundle"]);
+    }
+  }
+
+  // Live-push to any client currently viewing this token's panel.
+  const message = JSON.stringify({ type: "detail", mint: event.mint, event });
+  for (const client of browserServer.clients) {
+    if (client.readyState === WebSocket.OPEN && watching.get(client) === event.mint) {
+      client.send(message);
+    }
+  }
+});
+
+// Throttled real-time MC tick: push the SOL price + changed market caps so the
+// browser updates the table without being flooded by the trade firehose.
+setInterval(() => {
+  const priceChanged = solUsd !== lastSolUsd;
+  if (!mcDirty.size && !priceChanged) return;
+
+  const prices: Record<string, number> = {};
+  const risk: Record<string, string[]> = {};
+  const snipe: Record<string, number> = {};
+  for (const mint of mcDirty) {
+    const mc = marketCaps.get(mint);
+    if (mc !== undefined) prices[mint] = mc;
+    const reasons = riskByMint.get(mint);
+    if (reasons?.length) risk[mint] = reasons;
+    const sniped = firstSecBuy.get(mint);
+    if (sniped !== undefined) snipe[mint] = sniped;
+  }
+  mcDirty.clear();
+  lastSolUsd = solUsd;
+
+  const message = JSON.stringify({ type: "mc", solUsd, prices, risk, snipe });
+  for (const client of browserServer.clients) {
+    if (client.readyState === WebSocket.OPEN) client.send(message);
+  }
+}, 1_500);
+
+server.listen(PORT, () => {
+  console.log(`pump.fun live is running at http://localhost:${PORT}`);
+});
+
+function shutdown(): void {
+  source.stop();
+  browserServer.close();
+  server.close(() => process.exit(0));
+}
+
+process.once("SIGINT", shutdown);
+process.once("SIGTERM", shutdown);

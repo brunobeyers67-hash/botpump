@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Wallet scanner — pump.fun live</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <main>
+      <header>
+        <div>
+          <p class="eyebrow"><span id="status-dot"></span><span id="status">Connecting</span></p>
+          <h1>wallet <em>scanner</em></h1>
+          <p class="subtitle">Tous les achats &amp; ventes d'un wallet, en direct.</p>
+        </div>
+        <div class="head-right">
+          <a href="/" class="page-link">← Live feed</a>
+          <p id="count" class="count">0 trades</p>
+          <p id="api-count" class="count">0 events API</p>
+        </div>
+      </header>
+
+      <form class="wallet-bar" id="wallet-form">
+        <input id="wallet-input" type="text" placeholder="Adresse du wallet à scanner…" autocomplete="off" spellcheck="false" value="4i65gQNSNsqeB5D7tniynCoQtAkC5RwSdcXd3xYAMiz3" />
+        <button type="submit" class="scan" id="wallet-scan">Scanner</button>
+      </form>
+
+      <div id="wallet-stats" class="detail-stats"></div>
+
+      <section class="feed-wrap">
+        <table>
+          <thead><tr><th>Type</th><th>Token</th><th>SOL</th><th>Tokens</th><th>MC</th><th>When</th></tr></thead>
+          <tbody id="wtrades"></tbody>
+        </table>
+        <p id="wempty">Entre une adresse de wallet et clique sur « Scanner ».</p>
+      </section>
+
+      <div class="sim-section">
+        <div class="sim-head">
+          <div>
+            <h2 class="sim-title">Simulations — grille entrées / sorties</h2>
+            <p class="sim-rule">Entrées −2 / −7 / −10 / −20 % · sorties (take-profit) +7 / +10 / +15 / +20 / +30 / +50 % · résultat total cumulé par combinaison.</p>
+          </div>
+          <div id="sim-meta" class="sim-meta"></div>
+        </div>
+        <div class="sim-grid-wrap">
+          <table class="sim-table">
+            <thead>
+              <tr>
+                <th>Entrée</th><th>Sortie (TP)</th><th class="num">Trades</th><th class="num">Réussite</th>
+                <th class="num">P&amp;L total</th><th class="num">P&amp;L moyen</th><th class="num">Meilleur</th><th class="num">Pire</th><th></th>
+              </tr>
+            </thead>
+            <tbody id="sim-rows"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <h2 class="wallet-section">Activité des tokens détenus <span id="scanned-tokens" class="scanned"></span></h2>
+      <section class="feed-wrap">
+        <table>
+          <thead><tr><th>Type</th><th>Token</th><th>Trader</th><th>SOL</th><th>Tokens</th><th>MC</th><th>When</th></tr></thead>
+          <tbody id="ttrades"></tbody>
+        </table>
+        <p id="tempty">Dès que le wallet achète un token, tous ses trades on-chain s'affichent ici — jusqu'à ce que le wallet le vende.</p>
+      </section>
+    </main>
+    <script type="module" src="/wallet.js"></script>
+  </body>
+</html>
