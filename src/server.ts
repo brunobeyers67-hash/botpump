@@ -34,6 +34,8 @@ const walletWatching = new Map<WebSocket, string>();
 // via a per-token logsSubscribe (covers bonding curve AND PumpSwap/AMM).
 const tokenScans = new Map<WebSocket, Set<string>>();
 const walletFeed = new PumpPortalWalletFeed();
+// Wallet mirrored for REAL trading, independent of any open browser tab.
+const TRADE_WALLET = process.env.TRADE_WALLET?.trim() || "";
 
 // Once the wallet buys a token we keep streaming its trades for this long —
 // regardless of when the wallet sells — so client-side strategies can play out
@@ -89,10 +91,12 @@ walletFeed.handlers(
       if (tokenScans.get(client)?.has(trade.mint)) client.send(tokenMsg);
     }
 
-    // Real trading (global, OFF by default): mirror watched-wallet buys and
-    // feed every price to open positions so they exit per the chosen strategy.
+    // Real trading (global, OFF by default). Mirror the configured TRADE_WALLET
+    // (browser-independent) if set, else any wallet a browser is watching.
     void trader.onPrice(trade.mint, trade.marketCapSol as number, Date.now());
-    if (trade.txType === "buy" && [...walletWatching.values()].includes(trade.traderPublicKey)) {
+    const mirror = TRADE_WALLET ? trade.traderPublicKey === TRADE_WALLET : [...walletWatching.values()].includes(trade.traderPublicKey);
+    if (trade.txType === "buy" && mirror) {
+      startTracking(trade.mint); // ensure the price feed for exits runs even with no browser open
       void trader.onWalletBuy(trade.mint, trade.marketCapSol, trade.solAmount, trade.pool, trade.signature);
     }
   },
@@ -320,6 +324,12 @@ startTelegram({
   setDivisor: (n) => trader.setDivisor(n),
   status: () => trader.status()
 });
+
+// Mirror a fixed wallet 24/7 (no browser needed): subscribe its trades on boot.
+if (TRADE_WALLET && walletFeed.enabled) {
+  walletFeed.watchAccount(TRADE_WALLET);
+  console.log(`[trade] wallet copié en continu: ${TRADE_WALLET}`);
+}
 
 server.listen(PORT, () => {
   console.log(`pump.fun live is running at http://localhost:${PORT}`);
