@@ -19,11 +19,18 @@ db.exec(`
   );
   CREATE TABLE IF NOT EXISTS sim_trades (
     id INTEGER PRIMARY KEY AUTOINCREMENT, combo TEXT, mint TEXT,
-    entryMc REAL, exitMc REAL, pnlPct REAL, reason TEXT, closedAt INTEGER
+    entryMc REAL, exitMc REAL, pnlPct REAL, reason TEXT, closedAt INTEGER,
+    active INTEGER NOT NULL DEFAULT 1
   );
   CREATE INDEX IF NOT EXISTS idx_trades_mint ON trades (mint);
   CREATE INDEX IF NOT EXISTS idx_sim_combo ON sim_trades (combo);
 `);
+
+// Migration: add `active` to older DBs so "reset" can archive (not delete).
+const simCols = db.prepare("PRAGMA table_info(sim_trades)").all() as unknown as { name: string }[];
+if (!simCols.some((c) => c.name === "active")) {
+  db.exec("ALTER TABLE sim_trades ADD COLUMN active INTEGER NOT NULL DEFAULT 1");
+}
 
 const nn = (v: unknown): string | number | null =>
   v === undefined || v === null ? null : (v as string | number);
@@ -78,9 +85,11 @@ export function saveSimTrade(t: SimTrade): void {
 }
 
 export function loadSimTrades(): SimTrade[] {
-  return db.prepare("SELECT combo,mint,entryMc,exitMc,pnlPct,reason,closedAt FROM sim_trades ORDER BY closedAt ASC").all() as unknown as SimTrade[];
+  // Only the active (non-archived) trades feed the live grid.
+  return db.prepare("SELECT combo,mint,entryMc,exitMc,pnlPct,reason,closedAt FROM sim_trades WHERE active = 1 ORDER BY closedAt ASC").all() as unknown as SimTrade[];
 }
 
 export function clearSimTrades(): void {
-  db.prepare("DELETE FROM sim_trades").run();
+  // Archive instead of delete: the grid resets but every trade stays for study.
+  db.prepare("UPDATE sim_trades SET active = 0").run();
 }
