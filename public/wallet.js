@@ -455,6 +455,8 @@ function renderMeta() {
     `<span class="chip">Réussite ${n ? ((wins / n) * 100).toFixed(0) : 0}%</span>` +
     `<span class="chip">P&L cumulé <b class="${sum >= 0 ? "pos" : "neg"}">${sum >= 0 ? "+" : ""}${sum.toFixed(0)}%</b></span>` +
     `<span class="chip">Meilleure stratégie <b>${escapeHtml(bestCombo ? stratName(bestCombo) : "—")}</b></span>` +
+    `<a href="/export/simulations.csv" class="sim-reset" download>⬇ Export simulations</a>` +
+    `<a href="/export/trades.csv" class="sim-reset" download>⬇ Export trades</a>` +
     `<button type="button" id="sim-reset" class="sim-reset">Réinitialiser</button>`;
 }
 

@@ -6,7 +6,7 @@ import { WebSocket, WebSocketServer } from "ws";
 import type { PumpFunEvent } from "./types.js";
 import { OnchainSource } from "./sources/onchain.js";
 import { PumpPortalWalletFeed } from "./sources/pumpportal-wallet.js";
-import { saveCreation, loadCreations, saveTrade, saveSimTrade, loadSimTrades, clearSimTrades } from "./db.js";
+import { saveCreation, loadCreations, saveTrade, saveSimTrade, loadSimTrades, clearSimTrades, exportSimTrades, exportTrades } from "./db.js";
 import * as trader from "./trader.js";
 import { startTelegram, sendTelegram } from "./telegram.js";
 
@@ -143,6 +143,26 @@ setInterval(() => void refreshSolPrice(), 30_000);
 
 const app = express();
 app.use(express.static("public"));
+
+// CSV exports for later analysis (all rows, archived included).
+const csvCell = (v: unknown): string => {
+  const s = v === null || v === undefined ? "" : String(v);
+  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+};
+function sendCsv(res: express.Response, filename: string, header: string[], rows: unknown[][]): void {
+  const body = [header.join(","), ...rows.map((r) => r.map(csvCell).join(","))].join("\n");
+  res.setHeader("Content-Type", "text/csv; charset=utf-8");
+  res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+  res.send(body);
+}
+app.get("/export/simulations.csv", (_req, res) => {
+  const rows = exportSimTrades().map((r) => [r.id, r.combo, r.mint, r.entryMc, r.exitMc, r.pnlPct, r.reason, r.closedAt, new Date(r.closedAt).toISOString(), r.active]);
+  sendCsv(res, "simulations.csv", ["id", "strategie", "mint", "entryMc", "exitMc", "pnlPct", "issue", "closedAt", "date", "active"], rows);
+});
+app.get("/export/trades.csv", (_req, res) => {
+  const rows = exportTrades().map((r) => [r.id, r.signature, r.mint, r.trader, r.txType, r.solAmount, r.tokenAmount, r.marketCapSol, r.pool, r.timestamp, new Date(r.timestamp).toISOString()]);
+  sendCsv(res, "trades.csv", ["id", "signature", "mint", "trader", "txType", "solAmount", "tokenAmount", "marketCapSol", "pool", "timestamp", "date"], rows);
+});
 
 const server = createServer(app);
 const browserServer = new WebSocketServer({ server, path: "/ws" });

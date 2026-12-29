@@ -32,7 +32,10 @@ h1 em { color: #a78bfa; font-style: normal; }
 .stat-label { font-size: .67rem; text-transform: uppercase; letter-spacing: .08em; color: #6b7280; }
 .stat-value { font-size: 1.3rem; font-weight: 650; font-variant-numeric: tabular-nums; letter-spacing: -.02em; line-height: 1.1; }
 .stat-sub { font-size: .68rem; color: #777f91; }
-.sim-reset { align-self: center; margin-left: auto; min-width: 0; padding: 8px 15px; font-size: .78rem; border-radius: 8px; }
+.sim-reset { align-self: center; min-width: 0; padding: 8px 15px; font-size: .78rem; border-radius: 8px; }
+a.sim-reset { display: inline-block; border: 1px solid #2a2e3a; background: #151821; color: #aeb5c5; text-decoration: none; }
+a.sim-reset:hover { color: #fff; background: #6d4aff; border-color: #896fff; }
+.sim-meta a.sim-reset:first-of-type { margin-left: auto; }
 
 /* Status pills (colored dot + label) */
 .status { display: inline-flex; align-items: center; gap: 7px; font-size: .78rem; font-weight: 600; }

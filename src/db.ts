@@ -93,3 +93,16 @@ export function clearSimTrades(): void {
   // Archive instead of delete: the grid resets but every trade stays for study.
   db.prepare("UPDATE sim_trades SET active = 0").run();
 }
+
+export interface SimTradeRow extends SimTrade { id: number; active: number; }
+export function exportSimTrades(): SimTradeRow[] {
+  return db.prepare("SELECT id,combo,mint,entryMc,exitMc,pnlPct,reason,closedAt,active FROM sim_trades ORDER BY closedAt ASC").all() as unknown as SimTradeRow[];
+}
+
+export interface TradeRow {
+  id: number; signature: string | null; mint: string; trader: string | null; txType: string | null;
+  solAmount: number | null; tokenAmount: number | null; marketCapSol: number | null; pool: string | null; timestamp: number;
+}
+export function exportTrades(): TradeRow[] {
+  return db.prepare("SELECT id,signature,mint,trader,txType,solAmount,tokenAmount,marketCapSol,pool,timestamp FROM trades ORDER BY timestamp ASC").all() as unknown as TradeRow[];
+}
