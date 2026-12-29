@@ -74,6 +74,10 @@ const STRATEGIES = [
 for (const s of STRATEGIES) s.legs = s.legs ?? (s.tp != null ? [{ tp: s.tp, frac: 1 }] : []);
 const sims = new Map();
 
+// Realistic friction applied to every simulated trade (entry + exit slippage +
+// fees). Subtracted from each trade's P&L so the estimates aren't over-optimistic.
+const SIM_COST_PCT = 8;
+
 // Closed simulations are recorded server-side (SQLite). The server sends the
 // history on connect ({type:"simHistory"}); we persist new ones via {t:"simRecord"}.
 let simHistory = [];
@@ -334,7 +338,8 @@ function endSim(mint) {
 }
 
 function recordResult(combo, rec) {
-  const trade = { combo, ...rec, closedAt: Date.now() };
+  // Apply realistic trading friction (entry + exit) to the result.
+  const trade = { combo, ...rec, pnlPct: rec.pnlPct - SIM_COST_PCT, closedAt: Date.now() };
   simHistory.push(trade);
   if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ t: "simRecord", trade }));
   renderGrid();
@@ -416,7 +421,7 @@ simRows.addEventListener("click", (event) => {
     if (!st) continue;
     if (st.status === "open") {
       // Blended P&L: realized from filled legs + unrealized on the remaining size.
-      const pnl = st.realized + st.remaining * ((sim.currentMc / st.entryMc - 1) * 100);
+      const pnl = st.realized + st.remaining * ((sim.currentMc / st.entryMc - 1) * 100) - SIM_COST_PCT;
       const partial = st.remaining < 1 ? ` <small>${Math.round(st.remaining * 100)}% restant</small>` : "";
       rowsHtml.push(`<tr><td>${padreLink(mint)}</td><td><span class="status status-open">En position${partial}</span></td><td class="num">${mcText(st.entryMc)}</td><td class="num">${mcText(sim.currentMc)}</td><td class="num ${pnlCls(pnl)}">${signedPct(pnl)}</td><td>en cours</td></tr>`);
     } else if (st.status === "waiting") {
